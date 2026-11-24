@@ -695,6 +695,99 @@ inline void getVRBundleFw(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
         "xyz.openbmc_project.Software.BundleVersion");
 }
 
+/**
+ * @brief Put the retimer bundle rows into the Redfish response.
+ *
+ * The firmware page reads RetimerBundle from
+ * /redfish/v1/UpdateService/FirmwareInventory/retimer_bundle_active.
+ * Each object uses the names the web UI already expects.
+ */
+inline void getRetimerBundleFw(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::shared_ptr<std::string>& swId, const std::string& dbusSvc)
+{
+    crow::connections::systemBus->async_method_call(
+        [asyncResp, swId](
+            const boost::system::error_code& errorCode,
+            const boost::container::flat_map<
+                std::string, std::variant<std::string, std::vector<std::string>>>&
+                propertiesList) {
+            if (errorCode)
+            {
+                BMCWEB_LOG_DEBUG("Retimer bundle GetAll failed: {}",
+                                 errorCode.message());
+                return;
+            }
+
+            std::vector<std::string> firmwareIds;
+            std::vector<std::string> slaveAddress;
+            std::vector<std::string> riser;
+            std::vector<std::string> status;
+            std::vector<std::string> versions;
+            std::vector<std::string> checksum;
+
+            for (const auto& [name, value] : propertiesList)
+            {
+                const auto* values = std::get_if<std::vector<std::string>>(&value);
+                if (values == nullptr)
+                {
+                    continue;
+                }
+                if (name == "FirmwareID")
+                {
+                    firmwareIds = *values;
+                }
+                else if (name == "SlaveAddress")
+                {
+                    slaveAddress = *values;
+                }
+                else if (name == "Riser")
+                {
+                    riser = *values;
+                }
+                else if (name == "Status")
+                {
+                    status = *values;
+                }
+                else if (name == "Versions")
+                {
+                    versions = *values;
+                }
+                else if (name == "Checksum")
+                {
+                    checksum = *values;
+                }
+            }
+
+            const std::size_t count = firmwareIds.size();
+            if (count == 0 || slaveAddress.size() != count ||
+                riser.size() != count || status.size() != count ||
+                versions.size() != count || checksum.size() != count)
+            {
+                BMCWEB_LOG_DEBUG(
+                    "Retimer bundle property arrays are empty or mismatched");
+                return;
+            }
+
+            nlohmann::json& members =
+                asyncResp->res.jsonValue["RetimerBundle"];
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                members.push_back({
+                    {"SlaveAddress", slaveAddress[i]},
+                    {"FirmwareID", firmwareIds[i]},
+                    {"FirmwareVersion", versions[i]},
+                    {"Riser", riser[i]},
+                    {"HealthStatus", status[i]},
+                    {"Checksum", checksum[i]},
+                });
+            }
+            (void)swId;
+        },
+        dbusSvc, "/xyz/openbmc_project/software/" + *swId,
+        "org.freedesktop.DBus.Properties", "GetAll",
+        "xyz.openbmc_project.Software.RetimerBundleVersion");
+}
 
 /**
  * @brief Updates programmable status of input swId into json response
