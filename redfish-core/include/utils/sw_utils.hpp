@@ -696,6 +696,49 @@ inline void getVRBundleFw(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
 }
 
 /**
+ * @brief Display helpers for the retimer table.
+ *
+ * bmc-retimer-update stores the new names itself. The saved file on the
+ * BMC can still hold names from an older updater (ID "ARIES", status
+ * "Pass"/"Fail"/"Unknown", checksum "0"), so those are mapped here.
+ */
+inline std::string retimerDisplayId(const std::string& id,
+                                    const std::string& riser)
+{
+    if (riser.empty() || id.find('-') != std::string::npos)
+    {
+        return id;
+    }
+    return id + "-" + riser;
+}
+
+inline std::string retimerDisplayStatus(const std::string& status)
+{
+    if (status == "Pass")
+    {
+        return "Update Completed";
+    }
+    if (status == "Fail")
+    {
+        return "Update Failed";
+    }
+    if (status.empty() || status == "Unknown")
+    {
+        return "Not Updated";
+    }
+    return status;
+}
+
+inline std::string retimerDisplayChecksum(const std::string& checksum)
+{
+    if (checksum.empty() || checksum == "0" || checksum == "Unknown")
+    {
+        return "Not available";
+    }
+    return checksum;
+}
+
+/**
  * @brief Put the retimer bundle rows into the Redfish response.
  *
  * The firmware page reads RetimerBundle from
@@ -775,11 +818,11 @@ inline void getRetimerBundleFw(
             {
                 members.push_back({
                     {"SlaveAddress", slaveAddress[i]},
-                    {"FirmwareID", firmwareIds[i]},
+                    {"FirmwareID", retimerDisplayId(firmwareIds[i], riser[i])},
                     {"FirmwareVersion", versions[i]},
                     {"Riser", riser[i]},
-                    {"HealthStatus", status[i]},
-                    {"Checksum", checksum[i]},
+                    {"HealthStatus", retimerDisplayStatus(status[i])},
+                    {"Checksum", retimerDisplayChecksum(checksum[i])},
                 });
             }
             (void)swId;
