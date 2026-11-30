@@ -205,6 +205,26 @@ inline bool isAllowedIpAddress(const crow::Request& req)
 }
 
 /**
+ * @brief  Host whose CBS a BIOS GET reads.
+ *
+ * Explicit ?HostNumber, then the source vNIC, then host0 in 1P/2P. In 2x1P
+ * a LAN GET without ?HostNumber (web UI Firmware, Overview and Policies
+ * pages) has no host0 to read, so it reads host1 (P0) instead of failing:
+ * /Bios also carries the BIOS ActiveSoftwareImage, which those pages need.
+ * Writes keep the strict resolveReadHost() check.
+ **/
+inline uint8_t biosReadHost(const crow::Request& req)
+{
+    redfish::amd_hpar::HostResolution res =
+        redfish::amd_hpar::resolveHost(req);
+    if (res.ambiguous)
+    {
+        return 1;
+    }
+    return res.hostNumber;
+}
+
+/**
  * @brief  Retrieves all CBS attributes data over DBus function
  *
  **/
@@ -255,13 +275,9 @@ inline void handleBiosServiceGet(
 
     asyncResp->res.jsonValue["Attributes"] = nlohmann::json::object();
 
-    // AMD HPAR (2x1P): resolve the host (explicit ?HostNumber -> source vNIC ->
-    // host0) and read that host's CBS. host0 is unchanged for 1P/2P.
-    uint8_t hostNumber = 0;
-    if (!redfish::amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
-    {
-        return;
-    }
+    // AMD HPAR (2x1P): read the resolved host's CBS. host0 is unchanged for
+    // 1P/2P.
+    uint8_t hostNumber = biosReadHost(req);
     std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
     std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
 
@@ -706,12 +722,8 @@ inline void handleBiosSettingsGet(
     asyncResp->res.jsonValue["Name"] = "BIOS Configuration";
     asyncResp->res.jsonValue["Attributes"] = nlohmann::json::object();
 
-    // AMD HPAR (2x1P): resolve host (explicit ?HostNumber -> vNIC -> host0).
-    uint8_t hostNumber = 0;
-    if (!redfish::amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
-    {
-        return;
-    }
+    // AMD HPAR (2x1P): resolve host (see biosReadHost).
+    uint8_t hostNumber = biosReadHost(req);
     std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
     std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
 
@@ -779,12 +791,8 @@ inline void handleBiosAttributeRegistryGet(
         return;
     }
 
-    // AMD HPAR (2x1P): resolve host (explicit ?HostNumber -> vNIC -> host0).
-    uint8_t hostNumber = 0;
-    if (!redfish::amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
-    {
-        return;
-    }
+    // AMD HPAR (2x1P): resolve host (see biosReadHost).
+    uint8_t hostNumber = biosReadHost(req);
     std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
     std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
 
