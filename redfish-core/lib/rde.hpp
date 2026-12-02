@@ -87,6 +87,7 @@ constexpr const char* rdeCacheManagerInterface =
 constexpr const char* rdeApcbDataTableProperty = "APCBDataTable";
 constexpr const char* socConfigurationTokenSubUri =
     "Oem/AMD/SocConfiguration/Token";
+constexpr const char* dramBootTimePprSubUri = "Oem/AMD/DramBootTimePPR";
 constexpr const char* rdeOperationTypeRead =
     "xyz.openbmc_project.RDE.Common.OperationType.READ";
 constexpr const char* rdeOperationTypePatch =
@@ -227,14 +228,15 @@ inline nlohmann::json handleDeferredBindings(const std::string& bejJsonInput,
     {
         return nlohmann::json::object();
     }
-    std::optional<nlohmann::json> jsonPayload = parseStringAsJson(bejJson);
-    if (!jsonPayload)
+    // The payload comes from pldmd over D-Bus, so parse it directly.
+    nlohmann::json jsonPayload = nlohmann::json::parse(bejJson, nullptr, false);
+    if (jsonPayload.is_discarded())
     {
         BMCWEB_LOG_ERROR(
             "RDE: Failed to parse BEJ JSON after deferred bindings");
         return nlohmann::json::object();
     }
-    return std::move(*jsonPayload);
+    return jsonPayload;
 }
 /**
  * @brief Process the TaskUpdated signal for an RDE Operation Task.
@@ -461,9 +463,12 @@ inline std::optional<std::string> suggestApcbTokenName(
     return std::nullopt;
 }
 
-inline void reportInvalidApcbToken(crow::Response& response,
-                                   const std::string& invalidKey,
-                                   const APCBDataTableEntryType& payloadTokenMap)
+inline void reportInvalidApcbToken(
+    crow::Response& response, const std::string& invalidKey,
+    const APCBDataTableEntryType& payloadTokenMap,
+    const char* recordNoun = "APCB configuration token",
+    const char* listNoun = "token names",
+    const char* getPath = "Oem/AMD/SocConfiguration/Token")
 {
     messages::propertyUnknown(response, invalidKey);
 
@@ -472,20 +477,19 @@ inline void reportInvalidApcbToken(crow::Response& response,
             suggestApcbTokenName(invalidKey, payloadTokenMap))
     {
         resolution = std::format(
-            "Unknown APCB configuration token '{}'. Did you mean '{}'? "
-            "Use GET .../Oem/AMD/SocConfiguration/Token to list all valid token names.",
-            invalidKey, *suggestion);
+            "Unknown {} '{}'. Did you mean '{}'? "
+            "Use GET .../{} to list all valid {}.",
+            recordNoun, invalidKey, *suggestion, getPath, listNoun);
         BMCWEB_LOG_ERROR(
-            "RDE: Invalid APCB token '{}', suggested correction '{}'",
+            "RDE: Invalid {} '{}', suggested correction '{}'", recordNoun,
             invalidKey, *suggestion);
     }
     else
     {
         resolution = std::format(
-            "Unknown APCB configuration token '{}'. "
-            "Use GET .../Oem/AMD/SocConfiguration/Token to list valid token names.",
-            invalidKey);
-        BMCWEB_LOG_ERROR("RDE: Invalid APCB token '{}'", invalidKey);
+            "Unknown {} '{}'. Use GET .../{} to list valid {}.", recordNoun,
+            invalidKey, getPath, listNoun);
+        BMCWEB_LOG_ERROR("RDE: Invalid {} '{}'", recordNoun, invalidKey);
     }
 
     auto& error = response.jsonValue["error"];
@@ -496,9 +500,167 @@ inline void reportInvalidApcbToken(crow::Response& response,
     }
 }
 
+
+inline bool isDramBootTimePprEntryField(const std::string& key)
+{
+    static constexpr const char* fields[] = {
+        "Bank",
+        "Channel",
+        "ChipSelect",
+        "Column",
+        "Device",
+        "DeviceTypeToRepair",
+        "ErrorCause",
+        "HardPPRDone",
+        "PPRLock",
+        "PPRUndo",
+        "PseudoChannel",
+        "RankMultiplier",
+        "RepairResult",
+        "RepairType",
+        "Reserved1",
+        "Reserved2",
+        "Row",
+        "Socket",
+        "SubChannel",
+        "TargetDevice",
+        "Valid",
+    };
+    for (const char* field : fields)
+    {
+        if (key == field)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool validatePprInteger(crow::Response& response, const std::string& name,
+                               const nlohmann::json& value)
+{
+    if (!value.is_number_integer())
+    {
+        messages::propertyValueIncorrect(response, name, value);
+        return false;
+    }
+    return true;
+}
+
+inline bool validateDramBootTimePprEntry(crow::Response& response,
+                                         const nlohmann::json& entry,
+                                         const std::string& prefix)
+{
+    if (!entry.is_object())
+    {
+        messages::propertyValueIncorrect(response, prefix, entry);
+        return false;
+    }
+
+    for (const auto& [key, value] : entry.items())
+    {
+        const std::string name = prefix + key;
+        if (key == "Extfield")
+        {
+            if (!value.is_object())
+            {
+                messages::propertyValueIncorrect(response, name, value);
+                return false;
+            }
+            for (const auto& [extKey, extValue] : value.items())
+            {
+                if (extKey != "ApcbDpprRepaiSerialOrAddressV3")
+                {
+                    messages::propertyUnknown(response, name + "." + extKey);
+                    return false;
+                }
+                if (!extValue.is_object())
+                {
+                    messages::propertyValueIncorrect(
+                        response, name + "." + extKey, extValue);
+                    return false;
+                }
+                for (const auto& [addrKey, addrValue] : extValue.items())
+                {
+                    if (addrKey != "NormalizedAddressOrSerialNumberHi" &&
+                        addrKey != "NormalizedAddressOrSerialNumberLo")
+                    {
+                        messages::propertyUnknown(
+                            response, name + "." + extKey + "." + addrKey);
+                        return false;
+                    }
+                    if (!validatePprInteger(
+                            response, name + "." + extKey + "." + addrKey,
+                            addrValue))
+                    {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (!isDramBootTimePprEntryField(key))
+        {
+            messages::propertyUnknown(response, name);
+            return false;
+        }
+        if (!validatePprInteger(response, name, value))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool validateDramBootTimePprPatch(crow::Response& response,
+                                         const nlohmann::json& jsonPayload)
+{
+    const nlohmann::json::object_t* requestObject =
+        jsonPayload.get_ptr<const nlohmann::json::object_t*>();
+    if (requestObject == nullptr || requestObject->empty())
+    {
+        messages::propertyValueIncorrect(response, "RequestBody", jsonPayload);
+        return false;
+    }
+
+    for (const auto& [key, value] : *requestObject)
+    {
+        if (key != "Entries")
+        {
+            messages::propertyUnknown(response, key);
+            return false;
+        }
+        if (!value.is_array())
+        {
+            messages::propertyValueIncorrect(response, key, value);
+            return false;
+        }
+        for (size_t index = 0; index < value.size(); ++index)
+        {
+            if (!validateDramBootTimePprEntry(
+                    response, value[index],
+                    "Entries/" + std::to_string(index) + "/"))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool isCachedRdeRecordUri(const std::string& uri)
+{
+    return uri == socConfigurationTokenSubUri || uri == dramBootTimePprSubUri;
+}
+
 inline bool validateSocConfigurationPatchTokenKeys(
     crow::Response& response, const nlohmann::json& jsonPayload,
-    const APCBDataTableType& apcbDataTable, const std::string& deviceUUID)
+    const APCBDataTableType& apcbDataTable, const std::string& deviceUUID,
+    const char* tableName = "APCBDataTable",
+    const char* recordNoun = "APCB configuration token",
+    const char* listNoun = "token names",
+    const char* getPath = "Oem/AMD/SocConfiguration/Token")
 {
     const nlohmann::json::object_t* requestObject =
         jsonPayload.get_ptr<const nlohmann::json::object_t*>();
@@ -511,9 +673,8 @@ inline bool validateSocConfigurationPatchTokenKeys(
     auto payloadTokenMapIt = apcbDataTable.find(deviceUUID);
     if (payloadTokenMapIt == apcbDataTable.end())
     {
-        BMCWEB_LOG_ERROR(
-            "RDE: APCBDataTable has no entry for device UUID {}",
-            deviceUUID);
+        BMCWEB_LOG_ERROR("RDE: {} has no entry for device UUID {}",
+                         tableName, deviceUUID);
         messages::internalError(response);
         return false;
     }
@@ -525,14 +686,15 @@ inline bool validateSocConfigurationPatchTokenKeys(
         (void)value;
         if (key.empty())
         {
-            BMCWEB_LOG_ERROR("RDE: Empty APCB token name in PATCH body");
+            BMCWEB_LOG_ERROR("RDE: Empty {} name in PATCH body", recordNoun);
             messages::propertyUnknown(response, key);
             return false;
         }
 
         if (payloadTokenMap.find(key) == payloadTokenMap.end())
         {
-            reportInvalidApcbToken(response, key, payloadTokenMap);
+            reportInvalidApcbToken(response, key, payloadTokenMap, recordNoun,
+                                   listNoun, getPath);
             return false;
         }
     }
@@ -662,8 +824,7 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
             responseSent = true;
             return;
         }
-        if (!isRoot && (subUri == socConfigurationTokenSubUri) &&
-            deviceUUID.empty())
+        if (!isRoot && isCachedRdeRecordUri(subUri) && deviceUUID.empty())
         {
             messages::serviceTemporarilyUnavailable(asyncResp->res, "30");
             responseSent = true;
@@ -1365,7 +1526,24 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
                 rdeEncodingFormatJSON, self->schema);
         };
 
-        if (self->subUri != socConfigurationTokenSubUri)
+        if (self->subUri == dramBootTimePprSubUri)
+        {
+            if (!validateDramBootTimePprPatch(self->asyncResp->res, jsonPayload))
+            {
+                BMCWEB_LOG_ERROR(
+                    "RDE: PATCH DramBootTimePPR schema validation failed for UUID {}",
+                    self->deviceUUID);
+                self->responseSent = true;
+                return;
+            }
+            BMCWEB_LOG_INFO(
+                "RDE: PATCH DramBootTimePPR schema validation passed for UUID {}",
+                self->deviceUUID);
+            startPatchOperation(jsonPayload.dump());
+            return;
+        }
+
+        if (!isCachedRdeRecordUri(self->subUri))
         {
             startPatchOperation(jsonPayload.dump());
             return;
@@ -1377,7 +1555,7 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
             [self, jsonPayload = std::move(jsonPayload),
              startPatchOperation = std::move(startPatchOperation)](
                 const boost::system::error_code& ec,
-                const APCBDataTableType& apcbDataTable) mutable {
+                const APCBDataTableType& recordTable) mutable {
                 if (ec)
                 {
                     BMCWEB_LOG_ERROR("RDE: APCBDataTable query failed: {}",
@@ -1388,19 +1566,19 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
                 }
 
                 if (!validateSocConfigurationPatchTokenKeys(
-                        self->asyncResp->res, jsonPayload, apcbDataTable,
+                        self->asyncResp->res, jsonPayload, recordTable,
                         self->deviceUUID))
                 {
                     BMCWEB_LOG_ERROR(
-                        "RDE: PATCH token validation failed for UUID {}",
-                        self->deviceUUID);
+                        "RDE: PATCH record validation failed for UUID {} uri {}",
+                        self->deviceUUID, self->subUri);
                     self->responseSent = true;
                     return;
                 }
 
                 BMCWEB_LOG_INFO(
-                    "RDE: PATCH token validation passed for UUID {}",
-                    self->deviceUUID);
+                    "RDE: PATCH record validation passed for UUID {} uri {}",
+                    self->deviceUUID, self->subUri);
                 startPatchOperation(jsonPayload.dump());
             });
     }
@@ -1519,6 +1697,23 @@ inline void handleRDEServicePath(
  */
 inline void requestRoutesRDEService(crow::App& app)
 {
+    BMCWEB_ROUTE(
+        app,
+        "/redfish/v1/Systems/<str>/Processors/<str>/Oem/AMD/DramBootTimePPR")
+        .privileges(redfish::privileges::patchProcessor)
+        .methods(boost::beast::http::verb::head, boost::beast::http::verb::get,
+                 boost::beast::http::verb::patch)(
+            [&app](const crow::Request& req,
+                   const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+                   const std::string& systemId, const std::string& deviceId) {
+                std::string baseUri = "/redfish/v1/Systems/" + systemId +
+                                      "/Processors/" + deviceId;
+
+                handleRDEServicePath(app, req, asyncResp, systemId, deviceId,
+                                     dramBootTimePprSubUri,
+                                     redfish::procSchemaName, baseUri);
+            });
+
     BMCWEB_ROUTE(
         app,
         "/redfish/v1/Systems/<str>/Processors/<str>/Oem/AMD/SocConfiguration/<path>")
