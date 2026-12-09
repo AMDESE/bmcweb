@@ -29,6 +29,7 @@ feature_options = [
     'redfish-allow-deprecated-power-thermal',
     'redfish-allow-rotational-fans',
     'redfish-allow-simple-update',
+    'redfish-amd-ppr-multi-host',
     'redfish-bmc-journal',
     'redfish-cpu-log',
     'redfish-dbus-log',
