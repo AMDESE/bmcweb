@@ -112,6 +112,15 @@ option(
                     are under /redfish/v1/Systems/system/LogServices/Crashdump'.''',
 )
 
+# BMCWEB_REDFISH_AMD_PPR_MULTI_HOST
+option(
+    'redfish-amd-ppr-multi-host',
+    type: 'feature',
+    value: 'disabled',
+    description: '''Route AMD PostPackageRepair requests to the per-host PPR
+                    daemon selected by ?HostNumber=0|1|2 (2x1P).''',
+)
+
 # BMCWEB_REDFISH_RDE
 option(
     'redfish-rde',

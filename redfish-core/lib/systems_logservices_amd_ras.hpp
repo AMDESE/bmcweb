@@ -4,6 +4,7 @@
 
 #include "bmcweb_config.h"
 
+#include "amd_host_inventory.hpp"
 #include "app.hpp"
 #include "async_resp.hpp"
 #include "dbus_singleton.hpp"
@@ -1411,6 +1412,57 @@ inline void requestRoutesAmdCrashdumpCollect(App& app)
 
 // PPR
 
+constexpr uint8_t maxPprHostNumber = 2;
+
+inline bool pprMultiHostSupported()
+{
+    return BMCWEB_REDFISH_AMD_PPR_MULTI_HOST;
+}
+
+// D-Bus service of the PPR daemon the request is for: one daemon per host
+// (xyz.openbmc_project.PostPackageRepair<N>) when per-host PPR is supported,
+// otherwise the single-system service, which rejects any non-zero HostNumber.
+inline bool pprServiceForRequest(
+    const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp, std::string& service)
+{
+    uint8_t requested = http_helpers::getHostNumberFromUrl(req);
+    if (!pprMultiHostSupported())
+    {
+        if (requested != 0)
+        {
+            messages::actionParameterNotSupported(
+                asyncResp->res, std::to_string(requested), "HostNumber");
+            return false;
+        }
+        service = amdPprFileObject;
+        return true;
+    }
+
+    if (requested > maxPprHostNumber)
+    {
+        messages::actionParameterNotSupported(
+            asyncResp->res, std::to_string(requested), "HostNumber");
+        return false;
+    }
+
+    uint8_t hostNumber = 0;
+    if (!amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
+    {
+        return false;
+    }
+    bool is2p = amd_hpar::is2pMode();
+    if (is2p != (hostNumber == 0))
+    {
+        messages::queryParameterOutOfRange(
+            asyncResp->res, std::to_string(hostNumber), "HostNumber",
+            is2p ? "0 (2P mode)" : "1-2 (2x1P/HPAR mode)");
+        return false;
+    }
+    service = std::string(amdPprFileObject) + std::to_string(hostNumber);
+    return true;
+}
+
 inline void requestRoutesPprService(App& app)
 {
     BMCWEB_ROUTE(app,
@@ -1455,18 +1507,28 @@ inline void requestRoutesPprService(App& app)
             asyncResp->res.jsonValue["DateTimeLocalOffset"] =
                 redfishDateTimeOffset.second;
 
+            std::string hostQuery;
+            if (pprMultiHostSupported())
+            {
+                uint8_t hostNumber = http_helpers::getHostNumberFromUrl(req);
+                if (hostNumber > 0 && hostNumber <= maxPprHostNumber)
+                {
+                    hostQuery = "?HostNumber=" + std::to_string(hostNumber);
+                }
+            }
+
             asyncResp->res.jsonValue["Actions"]["#LogService.pprStatus"]
                                     ["target"] = std::format(
-                "/redfish/v1/Systems/{}/LogServices/PostPackageRepair/Status",
-                BMCWEB_REDFISH_SYSTEM_URI_NAME);
+                "/redfish/v1/Systems/{}/LogServices/PostPackageRepair/Status{}",
+                BMCWEB_REDFISH_SYSTEM_URI_NAME, hostQuery);
             asyncResp->res.jsonValue["Actions"]["#LogService.pprConfig"]
                                     ["target"] = std::format(
-                "/redfish/v1/Systems/{}/LogServices/PostPackageRepair/Config",
-                BMCWEB_REDFISH_SYSTEM_URI_NAME);
+                "/redfish/v1/Systems/{}/LogServices/PostPackageRepair/Config{}",
+                BMCWEB_REDFISH_SYSTEM_URI_NAME, hostQuery);
             asyncResp->res.jsonValue["Actions"]["#LogService.pprFile"]
                                     ["target"] = std::format(
-                "/redfish/v1/Systems/{}/LogServices/PostPackageRepair/RepairData",
-                BMCWEB_REDFISH_SYSTEM_URI_NAME);
+                "/redfish/v1/Systems/{}/LogServices/PostPackageRepair/RepairData{}",
+                BMCWEB_REDFISH_SYSTEM_URI_NAME, hostQuery);
         });
 }
 
@@ -1479,15 +1541,15 @@ inline void requestRoutesPprService(App& app)
 inline bool oobPprEnable = false;
 
 static void setPostPackageRepairData(
-    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp, uint16_t Index,
-    uint16_t repairEntryNum, uint16_t repairType, uint16_t socNum,
-    std::vector<uint16_t> payload)
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& service, uint16_t Index, uint16_t repairEntryNum,
+    uint16_t repairType, uint16_t socNum, std::vector<uint16_t> payload)
 {
     std::optional<bool> RecordAdd = true;
 
     crow::connections::systemBus->async_method_call(
-        [asyncResp, Index, RecordAdd, repairEntryNum, repairType, socNum,
-         payload](const boost::system::error_code ec1, bool& recordAdd) {
+        [asyncResp, service, Index, RecordAdd, repairEntryNum, repairType,
+         socNum, payload](const boost::system::error_code ec1, bool& recordAdd) {
             if (ec1)
             {
                 BMCWEB_LOG_ERROR(
@@ -1499,7 +1561,7 @@ static void setPostPackageRepairData(
                              int(recordAdd));
 
             crow::connections::systemBus->async_method_call(
-                [asyncResp, RecordAdd,
+                [asyncResp, service, RecordAdd,
                  Index](const boost::system::error_code ec2) {
                     if (ec2)
                     {
@@ -1524,14 +1586,14 @@ static void setPostPackageRepairData(
                                 "DBUS success start Runtime Repair : Start {}",
                                 startRuntimeRepair);
                         },
-                        amdPprFileObject, amdPprFilePath, amdPprFileInterface,
+                        service, amdPprFilePath, amdPprFileInterface,
                         "startRuntimeRepair", Index);
                 },
-                amdPprFileObject, amdPprFilePath, "org.freedesktop.DBus.Properties",
+                service, amdPprFilePath, "org.freedesktop.DBus.Properties",
                 "Set", amdPprFileInterface, "RecordAdd",
                 std::variant<bool>(*RecordAdd));
         },
-        amdPprFileObject, amdPprFilePath, amdPprFileInterface,
+        service, amdPprFilePath, amdPprFileInterface,
         "setPostPackageRepairData", repairEntryNum, repairType, socNum,
         payload);
 }
@@ -1562,6 +1624,12 @@ inline void requestRoutesPprFile(App& app)
             {
                 messages::resourceNotFound(asyncResp->res, "ComputerSystem",
                                            systemName);
+                return;
+            }
+
+            std::string service;
+            if (!pprServiceForRequest(req, asyncResp, service))
+            {
                 return;
             }
 
@@ -1608,8 +1676,9 @@ inline void requestRoutesPprFile(App& app)
                         return;
                     }
                 }
-                setPostPackageRepairData(asyncResp, Index, RepairEntryNum,
-                                         RepairType, SocNum, Payload);
+                setPostPackageRepairData(asyncResp, service, Index,
+                                         RepairEntryNum, RepairType, SocNum,
+                                         Payload);
                 Index++;
             } // end of for loop
             messages::success(asyncResp->res);
@@ -1641,6 +1710,11 @@ inline void requestRoutesPprStatus(App& app)
                 {
                     messages::resourceNotFound(asyncResp->res, "ComputerSystem",
                                                systemName);
+                    return;
+                }
+                std::string service;
+                if (!pprServiceForRequest(req, asyncResp, service))
+                {
                     return;
                 }
                 crow::connections::systemBus->async_method_call(
@@ -1684,7 +1758,7 @@ inline void requestRoutesPprStatus(App& app)
 
                         messages::success(asyncResp->res);
                     },
-                    amdPprFileObject, amdPprFilePath, amdPprFileInterface,
+                    service, amdPprFilePath, amdPprFileInterface,
                     "getPostPackageRepairStatus");
             });
 }
@@ -1714,6 +1788,11 @@ inline void requestRoutesPprGetConfig(App& app)
                 {
                     messages::resourceNotFound(asyncResp->res, "ComputerSystem",
                                                systemName);
+                    return;
+                }
+                std::string service;
+                if (!pprServiceForRequest(req, asyncResp, service))
+                {
                     return;
                 }
                 crow::connections::systemBus->async_method_call(
@@ -1759,7 +1838,7 @@ inline void requestRoutesPprGetConfig(App& app)
 
                         messages::success(asyncResp->res);
                     },
-                    amdPprFileObject, amdPprFilePath, amdPprFileInterface,
+                    service, amdPprFilePath, amdPprFileInterface,
                     "getPostPackageRepairConfig");
             });
 }
@@ -1821,6 +1900,12 @@ inline void requestRoutesPprSetConfig(App& app)
                     return;
                 }
 
+                std::string service;
+                if (!pprServiceForRequest(req, asyncResp, service))
+                {
+                    return;
+                }
+
                 crow::connections::systemBus->async_method_call(
                     [asyncResp, flag,
                      data](const boost::system::error_code& ec, bool& result) {
@@ -1838,7 +1923,7 @@ inline void requestRoutesPprSetConfig(App& app)
                             int(result));
                         messages::success(asyncResp->res);
                     },
-                    amdPprFileObject, amdPprFilePath, amdPprFileInterface,
+                    service, amdPprFilePath, amdPprFileInterface,
                     "setPostPackageRepairConfig", flag, data);
             });
 }
