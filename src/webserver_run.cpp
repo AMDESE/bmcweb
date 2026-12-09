@@ -24,6 +24,7 @@
 #include "user_monitor.hpp"
 #include "vm_websocket.hpp"
 #include "watchdog.hpp"
+#include "vm1_websocket.hpp"
 #include "webassets.hpp"
 
 #include <boost/asio/io_context.hpp>
@@ -48,7 +49,7 @@ static void setLogLevel(const std::string& logLevel)
     BMCWEB_LOG_INFO("Requested log-level change to: {}", logLevel);
 }
 
-int run()
+int runWebserver()
 {
     boost::asio::io_context& io = getIoContext();
     App app;
@@ -67,7 +68,7 @@ int run()
 
     iface->initialize();
 
-    // Load the peristent data
+    // Load the persistent data
     persistent_data::getConfig();
 
     // Static assets need to be initialized before Authorization, because auth
@@ -110,6 +111,7 @@ int run()
     }
 
     crow::obmc_vm::requestRoutes(app);
+    crow::obmc_vm1::requestRoutes(app);
 
     if constexpr (BMCWEB_IBM_MANAGEMENT_CONSOLE)
     {

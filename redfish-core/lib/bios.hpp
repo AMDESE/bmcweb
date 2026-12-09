@@ -4,6 +4,7 @@
 
 #include "bmcweb_config.h"
 
+#include "amd_host_inventory.hpp"
 #include "app.hpp"
 #include "async_resp.hpp"
 #include "dbus_utility.hpp"
@@ -15,17 +16,218 @@
 #include "utils/sw_utils.hpp"
 
 #include <boost/beast/http/verb.hpp>
+#include <boost/url/format.hpp>
 
+#include <array>
+#include <cstddef>
 #include <format>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <memory>
+#include <ranges>
+#include <span>
 #include <string>
-
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <variant>
+#include <vector>
 namespace redfish
 {
 /**
  * BiosService class supports handle get method for bios.
  */
+using BiosAttrMap = std::map<std::string, std::variant<int64_t, std::string>>;
+using BiosRegistryRow =
+    std::map<std::string, std::variant<int64_t, std::string>>;
+using BiosRegistryAttrMap =
+    std::map<std::string, BiosRegistryRow>;
+
+inline constexpr std::string_view biosRegistryMetaInnerKey = "__v";
+// Convert json object to key value pair
+inline BiosAttrMap JsonToBiosAttributes(const nlohmann::json& j)
+{
+    BiosAttrMap iMap;
+    for (auto& [key, value] : j.items())
+    {
+        if (value.is_number_integer())
+        {
+            iMap[key] = value.get<int64_t>(); // Store as int64_t
+        }
+        else if (value.is_string())
+        {
+            iMap[key] = value.get<std::string>(); // Store as string
+        }
+        else
+        {
+            iMap[key] = std::string(value);
+        }
+    } // end of for loop
+
+    return iMap;
+}
+
+inline bool isBiosRegistryAttributeKey(std::string_view k)
+{
+    return k.size() >= 6 && k.compare(0, 6, "/Bios/") == 0;
+}
+
+inline void putJsonIntoRegistryRow(BiosRegistryRow& row, const std::string& fk,
+                                   const nlohmann::json& fv)
+{
+    if (fv.is_number_integer())
+    {
+        row[fk] = fv.get<int64_t>();
+    }
+    else if (fv.is_number_unsigned())
+    {
+        row[fk] = static_cast<int64_t>(fv.get<uint64_t>());
+    }
+    else if (fv.is_string())
+    {
+        row[fk] = fv.get<std::string>();
+    }
+    else if (fv.is_boolean())
+    {
+        row[fk] = fv.get<bool>() ? int64_t{1} : int64_t{0};
+    }
+    else if (!fv.is_null())
+    {
+        row[fk] = fv.dump();
+    }
+}
+
+inline BiosRegistryAttrMap JsonToBiosRegistryPutAttributes(const nlohmann::json& j)
+{
+    BiosRegistryAttrMap out;
+    if (j.contains("RegistryEntries"))
+    {
+        if (!j["RegistryEntries"].is_object())
+        {
+            return {};
+        }
+        const nlohmann::json& re = j["RegistryEntries"];
+
+        for (const auto& [key, value] : j.items())
+        {
+            if (key == "RegistryEntries")
+            {
+                continue;
+            }
+            BiosRegistryRow meta;
+            if (value.is_string())
+            {
+                meta[std::string{biosRegistryMetaInnerKey}] =
+                    value.get<std::string>();
+            }
+            else if (value.is_number_integer())
+            {
+                meta[std::string{biosRegistryMetaInnerKey}] =
+                    value.get<int64_t>();
+            }
+            else if (value.is_number_unsigned())
+            {
+                meta[std::string{biosRegistryMetaInnerKey}] =
+                    static_cast<int64_t>(value.get<uint64_t>());
+            }
+            else if (value.is_boolean())
+            {
+                meta[std::string{biosRegistryMetaInnerKey}] =
+                    value.get<bool>() ? int64_t{1} : int64_t{0};
+            }
+            else if (!value.is_null())
+            {
+                meta[std::string{biosRegistryMetaInnerKey}] = value.dump();
+            }
+            else
+            {
+                continue;
+            }
+            out[key] = std::move(meta);
+        }
+
+        if (!re.contains("Attributes") || !re["Attributes"].is_array())
+        {
+            const bool hasAttributes = re.contains("Attributes");
+            BMCWEB_LOG_ERROR(
+                "JsonToBiosRegistryPutAttributes: RegistryEntries.Attributes "
+                "missing or not a JSON array (has_Attributes={}, is_array={}); "
+                "returning metadata only",
+                hasAttributes,
+                hasAttributes && re["Attributes"].is_array());
+            return out;
+        }
+        for (const auto& el : re["Attributes"])
+        {
+            if (!el.is_object() || !el.contains("AttributeName"))
+            {
+                continue;
+            }
+            const std::string name = el["AttributeName"].get<std::string>();
+            BiosRegistryRow row;
+            for (const auto& [fk, fv] : el.items())
+            {
+                putJsonIntoRegistryRow(row, fk, fv);
+            }
+            out[name] = std::move(row);
+        }
+        return out;
+    }
+
+    if (j.contains("Attributes") && j["Attributes"].is_object())
+    {
+        return {};
+    }
+
+    return {};
+}
+
+/**
+ * @brief  Check for allowed IP Addresses for usbvNic interface
+ *
+ **/
+inline bool isAllowedIpAddress(const crow::Request& req)
+{
+    const std::string ipStr = req.ipAddress.to_string();
+
+    constexpr std::string_view usbVnic1 = "::ffff:192.168.31.1";
+    constexpr std::string_view usbVnic2 = "::ffff:192.168.31.2";
+
+    if (ipStr == usbVnic1 || ipStr == usbVnic2)
+    {
+        BMCWEB_LOG_WARNING(
+                "Reject request from usbvNIC");
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * @brief  Host whose CBS a BIOS GET reads.
+ *
+ * Explicit ?HostNumber, then the source vNIC, then host0 in 1P/2P. In 2x1P
+ * a LAN GET without ?HostNumber (web UI Firmware, Overview and Policies
+ * pages) has no host0 to read, so it reads host1 (P0) instead of failing:
+ * /Bios also carries the BIOS ActiveSoftwareImage, which those pages need.
+ * Writes keep the strict resolveReadHost() check.
+ **/
+inline uint8_t biosReadHost(const crow::Request& req)
+{
+    redfish::amd_hpar::HostResolution res =
+        redfish::amd_hpar::resolveHost(req);
+    if (res.ambiguous)
+    {
+        return 1;
+    }
+    return res.hostNumber;
+}
+
+/**
+ * @brief  Retrieves all CBS attributes data over DBus function
+ *
+ **/
 inline void handleBiosServiceGet(
     crow::App& app, const crow::Request& req,
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
@@ -51,16 +253,354 @@ inline void handleBiosServiceGet(
     asyncResp->res.jsonValue["@odata.id"] = std::format(
         "/redfish/v1/Systems/{}/Bios", BMCWEB_REDFISH_SYSTEM_URI_NAME);
     asyncResp->res.jsonValue["@odata.type"] = "#Bios.v1_1_0.Bios";
+    asyncResp->res.jsonValue["@Redfish.Settings"] = {
+        {"@odata.type", "#Settings.v1_3_3.Settings"}};
+    asyncResp->res.jsonValue["@Redfish.Settings"]["SettingsObject"] = {
+        {"@odata.id", "/redfish/v1/Systems/system/Bios/SD"}};
     asyncResp->res.jsonValue["Name"] = "BIOS Configuration";
+    asyncResp->res.jsonValue["AttributeRegistry"] = "BiosAttributeRegistry";
     asyncResp->res.jsonValue["Description"] = "BIOS Configuration Service";
     asyncResp->res.jsonValue["Id"] = "BIOS";
     asyncResp->res.jsonValue["Actions"]["#Bios.ResetBios"]["target"] =
-        std::format("/redfish/v1/Systems/{}/Bios/Actions/Bios.ResetBios",
-                    BMCWEB_REDFISH_SYSTEM_URI_NAME);
+        boost::urls::format(
+            "/redfish/v1/Systems/{}/Bios/Actions/Bios.ResetBios",
+            BMCWEB_REDFISH_SYSTEM_URI_NAME);
 
-    // Get the ActiveSoftwareImage and SoftwareImages
-    sw_util::populateSoftwareInformation(asyncResp, sw_util::biosPurpose, "",
-                                         true);
+    if (isAllowedIpAddress(req))
+    {
+        // Get the ActiveSoftwareImage and SoftwareImages
+        sw_util::populateSoftwareInformation(asyncResp, sw_util::biosPurpose, "",
+                                          true);
+    }
+
+    asyncResp->res.jsonValue["Attributes"] = nlohmann::json::object();
+
+    // AMD HPAR (2x1P): read the resolved host's CBS. host0 is unchanged for
+    // 1P/2P.
+    uint8_t hostNumber = biosReadHost(req);
+    std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
+    std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
+
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code ec, BiosAttrMap& newtable) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR(
+                    "GET - GetBiosAttribute D-Bus responses error: {}", ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+
+            nlohmann::json jsonObject;
+            for (const auto& [key, value] : newtable)
+            {
+                std::visit([&jsonObject,
+                            &key](const auto& val) { jsonObject[key] = val; },
+                           value);
+            }
+            if (!jsonObject.is_null())
+            {
+                asyncResp->res.jsonValue["Attributes"] = jsonObject;
+            }
+            messages::success(asyncResp->res);
+            return;
+        },
+        pcieSvc, pcieObj,
+        "xyz.openbmc_project.PCIe.PcieData", "GetBiosAttribute");
+}
+
+inline void setPendingAttributes(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const BiosAttrMap& patchMap, uint8_t hostNumber = 0)
+{
+    // AMD HPAR (2x1P): route to the per-host iodevices-inventory instance.
+    std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
+    std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
+    // now do the get the persistent value
+    crow::connections::systemBus->async_method_call(
+        [asyncResp, patchMap, pcieSvc, pcieObj](
+            const boost::system::error_code ec,
+            BiosAttrMap& PendingAttrData) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR(
+                    "setPendingAttributes - patch Get D-Bus responses error: {}",
+                    ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+
+            for (const auto& [key, value] : patchMap)
+            {
+                // This will insert the key if it doesn't exist,
+                // or update the value if it does.
+                PendingAttrData[key] = value;
+            }
+
+            // make dbus call transfer the data
+            crow::connections::systemBus->async_method_call(
+                [asyncResp](const boost::system::error_code ec1) {
+                    if (ec1)
+                    {
+                        BMCWEB_LOG_ERROR(
+                            "setPendingAttributes - D-Bus responses error: {}",
+                            ec1);
+                        messages::internalError(asyncResp->res);
+                        return;
+                    }
+                    BMCWEB_LOG_DEBUG("setPendingAttributes -  Dbus call pass ");
+                    messages::success(asyncResp->res);
+                    return;
+                },
+                pcieSvc, pcieObj,
+                "xyz.openbmc_project.PCIe.PcieData", "SetPendingAttribute",
+                PendingAttrData);
+        },
+        pcieSvc, pcieObj,
+        "xyz.openbmc_project.PCIe.PcieData", "GetPendingAttribute");
+}
+
+/**
+ * @brief Persist all CBS attributes data over DBus function
+ *
+ **/
+inline void setBiosAttributes(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const BiosAttrMap& table, uint8_t hostNumber = 0)
+{
+    // AMD HPAR (2x1P): route to the per-host iodevices-inventory instance.
+    std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
+    std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
+    // make dbus call transfer the data
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code ec) {
+            if (ec)
+            {
+                BMCWEB_LOG_DEBUG("SetBiosAttribute D-Bus responses error: {}",
+                                 ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+            messages::success(asyncResp->res);
+            asyncResp->res.jsonValue["status"] = "ok";
+            return;
+        },
+        pcieSvc, pcieObj,
+        "xyz.openbmc_project.PCIe.PcieData", "SetBiosAttribute", table);
+}
+
+inline void setBiosRegistryAttributes(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const BiosRegistryAttrMap& table, uint8_t hostNumber = 0)
+{
+    // AMD HPAR (2x1P): route to the per-host iodevices-inventory instance.
+    std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
+    std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code ec) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR(
+                    "SetBiosRegistryAttribute D-Bus responses error: {}", ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+            messages::success(asyncResp->res);
+            asyncResp->res.jsonValue["status"] = "ok";
+        },
+        pcieSvc, pcieObj,
+        "xyz.openbmc_project.PCIe.PcieData", "SetBiosRegistryAttribute",
+        table);
+}
+
+/**
+ * @brief Serve Patch request on CBS attributes data over DBus
+ *
+ **/
+inline void handleBiosServicePatch(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+    // validation -check if any CBS is available to do patch
+    nlohmann::json bJsonPatchObject =
+        nlohmann::json::parse(req.body(), nullptr, false);
+    if (!bJsonPatchObject.contains("Attributes"))
+    {
+        asyncResp->res.jsonValue["message"] = "Not valid input";
+        asyncResp->res.jsonValue["status"] = "error";
+        return;
+    }
+    // validation -user should select atleast one cbs attributes for
+    // modification
+    BiosAttrMap patchMap = JsonToBiosAttributes(bJsonPatchObject["Attributes"]);
+    if (patchMap.size() == 0)
+    {
+        asyncResp->res.jsonValue["message"] = "Not valid input";
+        asyncResp->res.jsonValue["status"] = "error";
+        return;
+    }
+
+    // AMD HPAR (2x1P): resolve host (explicit ?HostNumber -> vNIC -> host0).
+    uint8_t hostNumber = 0;
+    if (!redfish::amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
+    {
+        return;
+    }
+    std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
+    std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
+
+    // now do the get the persistent value
+    crow::connections::systemBus->async_method_call(
+        [asyncResp, patchMap, hostNumber](const boost::system::error_code ec,
+                                          BiosAttrMap& allData) {
+            if (ec)
+            {
+                BMCWEB_LOG_DEBUG(
+                    "PATCH - GetBiosAttribute D-Bus responses error: {}", ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+            // first get all cbs data
+            if (allData.size() == 0)
+            {
+                asyncResp->res.jsonValue["message"] = "No CBS data to patch";
+                asyncResp->res.jsonValue["status"] = "error";
+                return;
+            }
+            bool status = true;
+            // validation - Iterate through all keys from patchMap
+            // and check if key present or not in original cbs data
+            for (const auto& [key, value] : patchMap)
+            {
+                // If key exists in allData, update it
+                if (allData.find(key) != allData.end())
+                {
+                    allData[key] = value;
+                }
+                else
+                {
+                    status = false;
+                }
+            }
+            if (status)
+            {
+                // setBiosAttributes(asyncResp, allData);
+                setPendingAttributes(asyncResp, patchMap, hostNumber);
+                messages::success(asyncResp->res);
+                asyncResp->res.jsonValue["status"] = "ok";
+            }
+            else
+            {
+                asyncResp->res.jsonValue["message"] = "Invalid Key to patch";
+                asyncResp->res.jsonValue["status"] = "error";
+            }
+        },
+        pcieSvc, pcieObj,
+        "xyz.openbmc_project.PCIe.PcieData", "GetBiosAttribute");
+}
+
+/**
+ * @brief Serve POST request on CBS attributes data over DBus
+ *
+ **/
+inline void handleBiosServicePost(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
+    {
+        // Option currently returns no systems.  TBD
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    nlohmann::json biosPostJsonObject =
+        nlohmann::json::parse(req.body(), nullptr, false);
+    if (!biosPostJsonObject.contains("Attributes"))
+    {
+        asyncResp->res.jsonValue["message"] = "Not valid input";
+        return;
+    }
+
+    // call function with Param in
+    BiosAttrMap table = JsonToBiosAttributes(biosPostJsonObject["Attributes"]);
+    // AMD HPAR (2x1P): BIOS-only write; route by vNIC (explicit ?HostNumber
+    // override allowed), host0 for 1P/2P.
+    uint8_t hostNumber = redfish::amd_hpar::hostNumberFromReq(req);
+    // make dbus call transfer the data
+    setBiosAttributes(asyncResp, table, hostNumber);
+}
+
+/**
+ * @brief Serve PUT request on CBS attributes data over DBus
+ *
+ **/
+inline void handleBiosServicePut(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
+    {
+        // Option currently returns no systems.  TBD
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    nlohmann::json biosPostJsonObject =
+        nlohmann::json::parse(req.body(), nullptr, false);
+    if (!biosPostJsonObject.contains("Attributes"))
+    {
+        asyncResp->res.jsonValue["message"] = "Not valid input";
+        return;
+    }
+
+    // call function with Param in
+    BiosAttrMap table = JsonToBiosAttributes(biosPostJsonObject["Attributes"]);
+    // AMD HPAR (2x1P): BIOS-only write; route by vNIC (explicit ?HostNumber
+    // override allowed), host0 for 1P/2P.
+    uint8_t hostNumber = redfish::amd_hpar::hostNumberFromReq(req);
+    // make dbus call transfer the data
+    setBiosAttributes(asyncResp, table, hostNumber);
 }
 
 inline void requestRoutesBiosService(App& app)
@@ -69,6 +609,21 @@ inline void requestRoutesBiosService(App& app)
         .privileges(redfish::privileges::getBios)
         .methods(boost::beast::http::verb::get)(
             std::bind_front(handleBiosServiceGet, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Bios")
+        .privileges(redfish::privileges::patchBios)
+        .methods(boost::beast::http::verb::patch)(
+            std::bind_front(handleBiosServicePatch, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Bios")
+        .privileges(redfish::privileges::postBios)
+        .methods(boost::beast::http::verb::post)(
+            std::bind_front(handleBiosServicePost, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Bios")
+        .privileges(redfish::privileges::putBios)
+        .methods(boost::beast::http::verb::put)(
+            std::bind_front(handleBiosServicePut, std::ref(app)));
 }
 
 /**
@@ -103,13 +658,23 @@ inline void handleBiosResetPost(
         return;
     }
 
-    dbus::utility::async_method_call(
-        asyncResp,
-        [asyncResp](const boost::system::error_code& ec) {
+    // AMD HPAR (2x1P): resolve host for the clear-CMOS target. Precedence:
+    // explicit ?HostNumber (back-compat) -> source vNIC (BIOS, no URI change)
+    // -> host0 (1P/2P unchanged).
+    uint8_t hostNumber = redfish::amd_hpar::hostNumberFromReq(req);
+
+    crow::connections::systemBus->async_method_call(
+        [asyncResp, hostNumber](const boost::system::error_code& ec) {
             if (ec)
             {
-                BMCWEB_LOG_ERROR("Failed to reset bios: {}", ec);
-                messages::internalError(asyncResp->res);
+                std::string cmd =
+                    std::format("/sbin/amd-clear-cmos.sh Y {} &", hostNumber);
+                int systemRet = system(cmd.c_str());
+                if (systemRet == -1)
+                {
+                    BMCWEB_LOG_ERROR("Failed to clear CMOS");
+                    messages::internalError(asyncResp->res);
+                }
                 return;
             }
         },
@@ -123,6 +688,290 @@ inline void requestRoutesBiosReset(App& app)
         .privileges(redfish::privileges::postBios)
         .methods(boost::beast::http::verb::post)(
             std::bind_front(handleBiosResetPost, std::ref(app)));
+}
+
+/**
+ *  BiosSettingsGet method to support settings for pending cbs
+ */
+inline void handleBiosSettingsGet(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
+    {
+        // Option currently returns no systems.  TBD
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+    asyncResp->res.jsonValue["@odata.id"] = std::format(
+        "/redfish/v1/Systems/{}/Bios/SD", BMCWEB_REDFISH_SYSTEM_URI_NAME);
+    asyncResp->res.jsonValue["@odata.type"] = "#Bios.v1_1_0.Bios";
+    asyncResp->res.jsonValue["Id"] = "BIOS";
+    asyncResp->res.jsonValue["Name"] = "BIOS Configuration";
+    asyncResp->res.jsonValue["Attributes"] = nlohmann::json::object();
+
+    // AMD HPAR (2x1P): resolve host (see biosReadHost).
+    uint8_t hostNumber = biosReadHost(req);
+    std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
+    std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
+
+    // now do the get the persistent value
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code ec,
+                    BiosAttrMap& PendingAttrData) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR(
+                    "GetPendingAttributes - patch Get D-Bus responses error: {}",
+                    ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+
+            nlohmann::json jsonObject;
+            for (const auto& [key, value] : PendingAttrData)
+            {
+                std::visit([&jsonObject,
+                            &key](const auto& val) { jsonObject[key] = val; },
+                           value);
+            }
+            if (!jsonObject.is_null())
+            {
+                asyncResp->res.jsonValue["Attributes"] = jsonObject;
+            }
+            messages::success(asyncResp->res);
+            return;
+        },
+        pcieSvc, pcieObj,
+        "xyz.openbmc_project.PCIe.PcieData", "GetPendingAttribute");
+
+    return;
+}
+
+inline void requestRoutesBiosSettings(App& app)
+{
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Bios/SD")
+        .privileges(redfish::privileges::getBios)
+        .methods(boost::beast::http::verb::get)(
+            std::bind_front(handleBiosSettingsGet, std::ref(app)));
+}
+
+inline void handleBiosAttributeRegistryGet(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+
+    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem", systemName);
+        return;
+    }
+
+    // AMD HPAR (2x1P): resolve host (see biosReadHost).
+    uint8_t hostNumber = biosReadHost(req);
+    std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
+    std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
+
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code ec,
+                    BiosRegistryAttrMap& registryTable) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR(
+                    "GET - GetBiosRegistryAttribute D-Bus responses error: {}",
+                    ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+
+            nlohmann::ordered_json orderedRes;
+            orderedRes["@odata.type"] =
+                "#AttributeRegistry.v1_3_6.AttributeRegistry";
+            orderedRes["Id"] = "BiosAttributeRegistry";
+            orderedRes["Name"] = "BIOS Attribute Registry";
+            orderedRes["Language"] = "en";
+            orderedRes["OwningEntity"] = "BIOS";
+            orderedRes["RegistryVersion"] = "1.4.0";
+            orderedRes["RegistryPrefix"] = "BiosAttributeRegistry";
+            orderedRes["AttributeRegistry"] = nlohmann::json::object();
+
+            for (const auto& [key, row] : registryTable)
+            {
+                if (isBiosRegistryAttributeKey(key))
+                {
+                    continue;
+                }
+                if (!key.empty() && key[0] == '_' && key.size() > 1 &&
+                    key[1] == '_')
+                {
+                    continue;
+                }
+                auto mit = row.find(std::string{biosRegistryMetaInnerKey});
+                if (mit != row.end())
+                {
+                    std::visit(
+                        [&orderedRes, &key](const auto& val) {
+                            orderedRes[key] = val;
+                        },
+                        mit->second);
+                }
+                else if (row.size() == 1)
+                {
+                    std::visit(
+                        [&orderedRes, &key](const auto& val) {
+                            orderedRes[key] = val;
+                        },
+                        row.begin()->second);
+                }
+            }
+
+            nlohmann::json::array_t attributes;
+            attributes.reserve(registryTable.size());
+            for (const auto& [key, row] : registryTable)
+            {
+                if (!isBiosRegistryAttributeKey(key))
+                {
+                    continue;
+                }
+                nlohmann::json attr = nlohmann::json::object();
+                for (const auto& [fk, fv] : row)
+                {
+                    if (const auto* pi = std::get_if<int64_t>(&fv))
+                    {
+                        if (fk == "ReadOnly" || fk == "ResetRequired")
+                        {
+                            attr[fk] = (*pi != 0);
+                        }
+                        else
+                        {
+                            attr[fk] = *pi;
+                        }
+                    }
+                    else if (const auto* ps = std::get_if<std::string>(&fv))
+                    {
+                        attr[fk] = *ps;
+                    }
+                }
+                attributes.push_back(std::move(attr));
+            }
+            orderedRes["RegistryEntries"]["Attributes"] = std::move(attributes);
+
+            asyncResp->res.jsonValue = orderedRes;
+            messages::success(asyncResp->res);
+        },
+        pcieSvc, pcieObj,
+        "xyz.openbmc_project.PCIe.PcieData", "GetBiosRegistryAttribute");
+}
+
+inline void handleBiosAttributeRegistryPut(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+
+    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem", systemName);
+        return;
+    }
+
+    nlohmann::json body =
+        nlohmann::json::parse(req.body(), nullptr, false);
+    if (body.is_discarded())
+    {
+        messages::malformedJSON(asyncResp->res);
+        return;
+    }
+
+    BiosRegistryAttrMap table = JsonToBiosRegistryPutAttributes(body);
+    if (table.empty())
+    {
+        asyncResp->res.jsonValue["message"] = "Not valid input";
+        asyncResp->res.jsonValue["status"] = "error";
+	 BMCWEB_LOG_ERROR("JSON TO BIOS REGISTRY FAILED");
+        return;
+    }
+
+    // AMD HPAR (2x1P): BIOS-only write; route by vNIC (explicit ?HostNumber
+    // override allowed), host0 for 1P/2P.
+    uint8_t hostNumber = redfish::amd_hpar::hostNumberFromReq(req);
+    setBiosRegistryAttributes(asyncResp, table, hostNumber);
+}
+
+inline void requestRoutesBiosAttributeRegistry(App& app)
+{
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Bios/BiosAttributeRegistry")
+        .privileges(redfish::privileges::getBios)
+        .methods(boost::beast::http::verb::get)(
+            std::bind_front(handleBiosAttributeRegistryGet, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Bios/BiosAttributeRegistry")
+        .privileges(redfish::privileges::putAttributeRegistry)
+        .methods(boost::beast::http::verb::put)(
+            std::bind_front(handleBiosAttributeRegistryPut, std::ref(app)));
+}
+
+inline void handleBiosAttributeRegistryMetadataGet(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+
+    asyncResp->res.jsonValue["@odata.type"] = "#MessageRegistryFile.v1_1_0.MessageRegistryFile";
+    asyncResp->res.jsonValue["@odata.id"] = "/redfish/v1/Registries/BiosAttributeRegistry";
+    asyncResp->res.jsonValue["Id"] = "BiosAttributeRegistry";
+    asyncResp->res.jsonValue["Name"] = "BIOS Attribute Registry File";
+    asyncResp->res.jsonValue["Description"] = "BIOS Attribute Registry File Location";
+    asyncResp->res.jsonValue["Registry"] = "BiosAttributeRegistry.1.4.0";
+    asyncResp->res.jsonValue["Languages"] = {"en"};
+    asyncResp->res.jsonValue["Languages@odata.count"] = 1;
+
+    nlohmann::json::array_t location;
+    nlohmann::json::object_t obj;
+    obj["Language"] = "en";
+    obj["Uri"] = boost::urls::format("/redfish/v1/Systems/{}/Bios/BiosAttributeRegistry",
+                     BMCWEB_REDFISH_SYSTEM_URI_NAME);
+    location.emplace_back(std::move(obj));
+    asyncResp->res.jsonValue["Location"] = std::move(location);
+    asyncResp->res.jsonValue["Location@odata.count"] = 1;
 }
 
 } // namespace redfish

@@ -115,7 +115,7 @@ inline void extractNTPServersAndDomainNamesData(
 template <typename CallbackFunc>
 void getEthernetIfaceData(CallbackFunc&& callback)
 {
-    sdbusplus::message::object_path path("/xyz/openbmc_project/network");
+    sdbusplus::object_path path("/xyz/openbmc_project/network");
     dbus::utility::getManagedObjects(
         "xyz.openbmc_project.Network", path,
         [callback = std::forward<CallbackFunc>(callback)](
@@ -421,6 +421,12 @@ inline void handleProtocolEnabled(
             {
                 if (entry.first.starts_with(netBasePath))
                 {
+                    if (entry.second.empty())
+                    {
+                        BMCWEB_LOG_ERROR(
+                            "Protocol handler: Mapper returned entry with no service");
+                        continue;
+                    }
                     setDbusProperty(
                         asyncResp, "IPMI/ProtocolEnabled",
                         entry.second.begin()->first, entry.first,
@@ -456,8 +462,7 @@ inline void getNTPProtocolEnabled(
 
 inline std::string encodeServiceObjectPath(std::string_view serviceName)
 {
-    sdbusplus::message::object_path objPath(
-        "/xyz/openbmc_project/control/service");
+    sdbusplus::object_path objPath("/xyz/openbmc_project/control/service");
     objPath /= serviceName;
     return objPath.str;
 }

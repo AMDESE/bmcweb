@@ -55,6 +55,7 @@ struct Http2StreamData
     std::optional<bmcweb::HttpBody::reader> reqReader;
     std::string accept;
     std::string acceptEnc;
+    boost::optional<uint64_t> contentLength;
     Response res;
     std::optional<bmcweb::HttpBody::writer> writer;
 };
@@ -69,10 +70,12 @@ class HTTP2Connection :
     HTTP2Connection(
         boost::asio::ssl::stream<Adaptor>&& adaptorIn, Handler* handlerIn,
         std::function<std::string()>& getCachedDateStrF, HttpType httpTypeIn,
-        const std::shared_ptr<persistent_data::UserSession>& mtlsSessionIn) :
+        const std::shared_ptr<persistent_data::UserSession>& mtlsSessionIn,
+        boost::asio::ip::address ipIn) :
         httpType(httpTypeIn), adaptor(std::move(adaptorIn)),
         ngSession(initializeNghttp2Session()), handler(handlerIn),
-        getCachedDateStr(getCachedDateStrF), mtlsSession(mtlsSessionIn)
+        getCachedDateStr(getCachedDateStrF), mtlsSession(mtlsSessionIn),
+        ip(std::move(ipIn))
     {}
 
     void start()
@@ -113,9 +116,23 @@ class HTTP2Connection :
         BMCWEB_LOG_DEBUG("send_server_connection_header()");
 
         uint32_t maxStreams = 4;
-        std::array<nghttp2_settings_entry, 2> iv = {
-            {{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, maxStreams},
-             {NGHTTP2_SETTINGS_ENABLE_PUSH, 0}}};
+
+        // Both of these settings were found experimentally to allow a single
+        // fast stream to upload at a rate equivalent to http1.1  They will
+        // likely be tuned in the future.
+        uint32_t maxFrameSize = 1 << 14;
+        uint32_t windowSize = 1 << 20;
+        std::array<nghttp2_settings_entry, 4> iv = {{
+            {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, maxStreams},
+            {NGHTTP2_SETTINGS_ENABLE_PUSH, 0},
+            // Set an approximately 1MB window size
+            {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, windowSize},
+            {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, maxFrameSize},
+        }};
+        if (ngSession.setLocalWindowSize(NGHTTP2_FLAG_NONE, 0, 1 << 20) != 0)
+        {
+            BMCWEB_LOG_ERROR("Failed to set local window size");
+        }
         int rv = ngSession.submitSettings(iv);
         if (rv != 0)
         {
@@ -264,7 +281,7 @@ class HTTP2Connection :
 
     int onRequestRecv(int32_t streamId)
     {
-        BMCWEB_LOG_DEBUG("on_request_recv");
+        BMCWEB_LOG_DEBUG("onRequestRecv streamId:{}", streamId);
 
         auto it = streams.find(streamId);
         if (it == streams.end())
@@ -276,7 +293,7 @@ class HTTP2Connection :
         if (reqReader)
         {
             boost::beast::error_code ec;
-            bmcweb::HttpBody::reader::finish(ec);
+            reqReader->finish(ec);
             if (ec)
             {
                 BMCWEB_LOG_CRITICAL("Failed to finalize payload");
@@ -295,20 +312,24 @@ class HTTP2Connection :
         Response& thisRes = it->second.res;
 
         thisRes.setCompleteRequestHandler(
-            [this, streamId](Response& completeRes) {
+            [weakSelf = weak_from_this(), streamId](Response& completeRes) {
                 BMCWEB_LOG_DEBUG("res.completeRequestHandler called");
-                if (sendResponse(completeRes, streamId) != 0)
+                if (auto self = weakSelf.lock(); self)
                 {
-                    close();
-                    return;
+                    if (self->sendResponse(completeRes, streamId) != 0)
+                    {
+                        self->close();
+                        return;
+                    }
                 }
             });
+
         auto asyncResp =
             std::make_shared<bmcweb::AsyncResp>(std::move(it->second.res));
         if constexpr (!BMCWEB_INSECURE_DISABLE_AUTH)
         {
             thisReq.session = authentication::authenticate(
-                {}, asyncResp->res, thisReq.method(), thisReq.req, mtlsSession);
+                ip, asyncResp->res, thisReq.method(), thisReq.req, mtlsSession);
             if (!authentication::isOnAllowlist(thisReq.url().path(),
                                                thisReq.method()) &&
                 thisReq.session == nullptr)
@@ -321,13 +342,14 @@ class HTTP2Connection :
                 return 0;
             }
         }
-        std::string_view expected =
+        std::string_view expectedEtag =
             thisReq.getHeaderValue(boost::beast::http::field::if_none_match);
-        BMCWEB_LOG_DEBUG("Setting expected hash {}", expected);
-        if (!expected.empty())
+        BMCWEB_LOG_DEBUG("Setting expected etag {}", expectedEtag);
+        if (!expectedEtag.empty())
         {
-            asyncResp->res.setExpectedHash(expected);
+            asyncResp->res.setExpectedEtag(expectedEtag);
         }
+        it->second.req->ipAddress = ip;
         handler->handle(it->second.req, asyncResp);
         return 0;
     }
@@ -347,9 +369,15 @@ class HTTP2Connection :
             thisStream->second.reqReader;
         if (!reqReader)
         {
-            reqReader.emplace(
-                bmcweb::HttpBody::reader(thisStream->second.req->req.base(),
-                                         thisStream->second.req->req.body()));
+            Request::Body& req = thisStream->second.req->req;
+            reqReader.emplace(req.base(), req.body());
+            boost::beast::error_code initEc;
+            reqReader->init(thisStream->second.contentLength, initEc);
+            if (initEc)
+            {
+                BMCWEB_LOG_CRITICAL("Failed to initialize payload");
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
         }
         boost::beast::error_code ec;
         reqReader->put(boost::asio::const_buffer(data, len), ec);
@@ -365,7 +393,7 @@ class HTTP2Connection :
         nghttp2_session* /* session */, uint8_t flags, int32_t streamId,
         const uint8_t* data, size_t len, void* userData)
     {
-        BMCWEB_LOG_DEBUG("on_frame_recv_callback");
+        BMCWEB_LOG_DEBUG("onDataChunkRecvStatic");
         if (userData == nullptr)
         {
             BMCWEB_LOG_CRITICAL("user data was null?");
@@ -398,7 +426,8 @@ class HTTP2Connection :
                                          const nghttp2_frame* frame,
                                          void* userData)
     {
-        BMCWEB_LOG_DEBUG("on_frame_recv_callback");
+        BMCWEB_LOG_DEBUG("on_frame_recv_callback.  Frame type {}",
+                         static_cast<int>(frame->hd.type));
         if (userData == nullptr)
         {
             BMCWEB_LOG_CRITICAL("user data was null?");
@@ -483,13 +512,27 @@ class HTTP2Connection :
             }
             thisReq.method(verb);
         }
-        else if (nameSv == ":scheme")
+        else if (nameSv.starts_with(":"))
         {
-            // Nothing to check on scheme
+            // Ignore all other http2 headers
+            // :scheme and :authority are other valid http2 fields that might
+            // show up here.
         }
         else
         {
             thisReq.addHeader(nameSv, valueSv);
+            if (nameSv == "content-length")
+            {
+                uint64_t contentLength = 0;
+                auto [ptr, err] = std::from_chars(valueSv.begin(),
+                                                  valueSv.end(), contentLength);
+                if (err != std::errc() || ptr != valueSv.end())
+                {
+                    BMCWEB_LOG_ERROR("Invalid content length {}", valueSv);
+                    return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                }
+                thisStream->second.contentLength = contentLength;
+            }
         }
         return 0;
     }
@@ -531,6 +574,11 @@ class HTTP2Connection :
             BMCWEB_LOG_DEBUG("create stream for id {}", frame.hd.stream_id);
 
             streams[frame.hd.stream_id];
+            if (ngSession.setLocalWindowSize(
+                    NGHTTP2_FLAG_NONE, frame.hd.stream_id, 16384 * 32) != 0)
+            {
+                BMCWEB_LOG_ERROR("Failed to set local window size");
+            }
         }
         return 0;
     }
@@ -608,8 +656,13 @@ class HTTP2Connection :
 
         if (ec)
         {
-            BMCWEB_LOG_ERROR("{} Error while reading: {}", logPtr(this),
-                             ec.message());
+            // EOF is normal when client closes HTTP/2 connection
+            // Only log non-EOF errors
+            if (ec != boost::asio::error::eof)
+            {
+                BMCWEB_LOG_ERROR("{} Error while reading: {}", logPtr(this),
+                                 ec.message());
+            }
             close();
             BMCWEB_LOG_DEBUG("{} from read(1)", logPtr(this));
             return;
@@ -661,6 +714,7 @@ class HTTP2Connection :
     std::function<std::string()>& getCachedDateStr;
 
     std::shared_ptr<persistent_data::UserSession> mtlsSession;
+    boost::asio::ip::address ip;
 
     using std::enable_shared_from_this<
         HTTP2Connection<Adaptor, Handler>>::shared_from_this;

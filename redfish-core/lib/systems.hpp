@@ -21,6 +21,7 @@
 #include "query.hpp"
 #include "redfish_util.hpp"
 #include "registries/privilege_registry.hpp"
+#include "utils/asset_utils.hpp"
 #include "utils/dbus_utils.hpp"
 #include "utils/json_utils.hpp"
 #include "utils/pcie_util.hpp"
@@ -37,6 +38,7 @@
 #include <boost/system/linux_error.hpp>
 #include <boost/url/format.hpp>
 #include <nlohmann/json.hpp>
+#include <sdbusplus/asio/property.hpp>
 #include <sdbusplus/message/native_types.hpp>
 #include <sdbusplus/unpack_properties.hpp>
 
@@ -258,10 +260,10 @@ inline void afterGetUUID(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     }
     BMCWEB_LOG_DEBUG("Got {} UUID properties.", properties.size());
 
-    const std::string* uUID = nullptr;
+    const std::string* uuid = nullptr;
 
     const bool success = sdbusplus::unpackPropertiesNoThrow(
-        dbus_utils::UnpackErrorPrinter(), properties, "UUID", uUID);
+        dbus_utils::UnpackErrorPrinter(), properties, "UUID", uuid);
 
     if (!success)
     {
@@ -269,9 +271,9 @@ inline void afterGetUUID(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
         return;
     }
 
-    if (uUID != nullptr)
+    if (uuid != nullptr)
     {
-        std::string valueStr = *uUID;
+        std::string valueStr = *uuid;
         if (valueStr.size() == 32)
         {
             valueStr.insert(8, 1, '-');
@@ -297,41 +299,18 @@ inline void afterGetInventory(
     }
     BMCWEB_LOG_DEBUG("Got {} properties for system", propertiesList.size());
 
-    const std::string* partNumber = nullptr;
-    const std::string* serialNumber = nullptr;
-    const std::string* manufacturer = nullptr;
-    const std::string* model = nullptr;
+    asset_utils::extractAssetInfo(asyncResp, ""_json_pointer, propertiesList,
+                                  false);
+
     const std::string* subModel = nullptr;
 
     const bool success = sdbusplus::unpackPropertiesNoThrow(
-        dbus_utils::UnpackErrorPrinter(), propertiesList, "PartNumber",
-        partNumber, "SerialNumber", serialNumber, "Manufacturer", manufacturer,
-        "Model", model, "SubModel", subModel);
+        dbus_utils::UnpackErrorPrinter(), propertiesList, "SubModel", subModel);
 
     if (!success)
     {
         messages::internalError(asyncResp->res);
         return;
-    }
-
-    if (partNumber != nullptr)
-    {
-        asyncResp->res.jsonValue["PartNumber"] = *partNumber;
-    }
-
-    if (serialNumber != nullptr)
-    {
-        asyncResp->res.jsonValue["SerialNumber"] = *serialNumber;
-    }
-
-    if (manufacturer != nullptr)
-    {
-        asyncResp->res.jsonValue["Manufacturer"] = *manufacturer;
-    }
-
-    if (model != nullptr)
-    {
-        asyncResp->res.jsonValue["Model"] = *model;
     }
 
     if (subModel != nullptr)
@@ -475,10 +454,10 @@ inline void getHostState(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
                          const uint64_t computerSystemIndex)
 {
     BMCWEB_LOG_DEBUG("Get host information.");
-    sdbusplus::message::object_path path =
-        getHostStateObjectPath(computerSystemIndex);
+    sdbusplus::object_path path =
+        systems_utils::getHostStateObjectPath(computerSystemIndex);
     dbus::utility::getProperty<std::string>(
-        getHostStateServiceName(computerSystemIndex), path,
+        systems_utils::getHostStateServiceName(computerSystemIndex), path,
         "xyz.openbmc_project.State.Host", "CurrentHostState",
         [asyncResp](const boost::system::error_code& ec,
                     const std::string& hostState) {
@@ -779,10 +758,10 @@ inline int assignBootParameters(
 inline void getBootProgress(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
                             const uint64_t computerSystemIndex)
 {
-    sdbusplus::message::object_path path =
-        getHostStateObjectPath(computerSystemIndex);
+    sdbusplus::object_path path =
+        systems_utils::getHostStateObjectPath(computerSystemIndex);
     dbus::utility::getProperty<std::string>(
-        getHostStateServiceName(computerSystemIndex), path,
+        systems_utils::getHostStateServiceName(computerSystemIndex), path,
         "xyz.openbmc_project.State.Boot.Progress", "BootProgress",
         [asyncResp](const boost::system::error_code ec,
                     const std::string& bootProgressStr) {
@@ -812,10 +791,10 @@ inline void getBootProgressLastStateTime(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const uint64_t computerSystemIndex)
 {
-    sdbusplus::message::object_path path =
-        getHostStateObjectPath(computerSystemIndex);
+    sdbusplus::object_path path =
+        systems_utils::getHostStateObjectPath(computerSystemIndex);
     dbus::utility::getProperty<uint64_t>(
-        getHostStateServiceName(computerSystemIndex), path,
+        systems_utils::getHostStateServiceName(computerSystemIndex), path,
         "xyz.openbmc_project.State.Boot.Progress", "BootProgressLastUpdate",
         [asyncResp](const boost::system::error_code& ec,
                     const uint64_t lastStateTime) {
@@ -849,8 +828,8 @@ inline void getBootOverrideType(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const uint64_t computerSystemIndex)
 {
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "boot";
 
     dbus::utility::getProperty<std::string>(
@@ -894,8 +873,8 @@ inline void getBootOverrideMode(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const uint64_t computerSystemIndex)
 {
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "boot";
     dbus::utility::getProperty<std::string>(
         "xyz.openbmc_project.Settings", path,
@@ -949,8 +928,8 @@ inline void getBootOverrideSource(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const uint64_t computerSystemIndex)
 {
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "boot";
 
     dbus::utility::getProperty<std::string>(
@@ -1009,8 +988,8 @@ inline void processBootOverrideEnable(
         return;
     }
 
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "boot";
     path /= "one_time";
 
@@ -1052,8 +1031,8 @@ inline void getBootOverrideEnable(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const uint64_t computerSystemIndex)
 {
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "boot";
 
     dbus::utility::getProperty<bool>(
@@ -1115,10 +1094,10 @@ inline void getLastResetTime(
     const uint64_t computerSystemIndex)
 {
     BMCWEB_LOG_DEBUG("Getting System Last Reset Time");
-    sdbusplus::message::object_path path =
-        getChassisStateObjectPath(computerSystemIndex);
+    sdbusplus::object_path path =
+        systems_utils::getChassisStateObjectPath(computerSystemIndex);
     dbus::utility::getProperty<uint64_t>(
-        getChassisStateServiceName(computerSystemIndex), path,
+        systems_utils::getChassisStateServiceName(computerSystemIndex), path,
         "xyz.openbmc_project.State.Chassis", "LastStateChangeTime",
         [asyncResp](const boost::system::error_code& ec,
                     uint64_t lastResetTime) {
@@ -1156,10 +1135,10 @@ inline void getAutomaticRebootAttempts(
     const uint64_t computerSystemIndex)
 {
     BMCWEB_LOG_DEBUG("Get Automatic Retry policy");
-    sdbusplus::message::object_path path =
-        getHostStateObjectPath(computerSystemIndex);
+    sdbusplus::object_path path =
+        systems_utils::getHostStateObjectPath(computerSystemIndex);
     dbus::utility::getAllProperties(
-        getHostStateServiceName(computerSystemIndex), path,
+        systems_utils::getHostStateServiceName(computerSystemIndex), path,
         "xyz.openbmc_project.Control.Boot.RebootAttempts",
         [asyncResp{asyncResp}](
             const boost::system::error_code& ec,
@@ -1219,8 +1198,8 @@ inline void getAutomaticRetryPolicy(
 {
     BMCWEB_LOG_DEBUG("Get Automatic Retry policy");
 
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "auto_reboot";
 
     dbus::utility::getProperty<bool>(
@@ -1284,8 +1263,8 @@ inline void setAutomaticRetryAttempts(
     BMCWEB_LOG_DEBUG("Set Automatic Retry Attempts.");
 
     setDbusProperty(asyncResp, "Boot/AutomaticRetryAttempts",
-                    getHostStateServiceName(computerSystemIndex),
-                    getHostStateObjectPath(computerSystemIndex),
+                    systems_utils::getHostStateServiceName(computerSystemIndex),
+                    systems_utils::getHostStateObjectPath(computerSystemIndex),
                     "xyz.openbmc_project.Control.Boot.RebootAttempts",
                     "RetryAttempts", retryAttempts);
 }
@@ -1327,8 +1306,8 @@ inline void getPowerRestorePolicy(
 {
     BMCWEB_LOG_DEBUG("Get power restore policy");
 
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "power_restore_policy";
 
     dbus::utility::getProperty<std::string>(
@@ -1419,8 +1398,8 @@ inline void getTrustedModuleRequiredToBootCallback(
 
     if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
     {
-        if (!indexMatchingSubTreeMapObjectPath(asyncResp, computerSystemIndex,
-                                               subtree, path, service))
+        if (!systems_utils::indexMatchingSubTreeMapObjectPath(
+                asyncResp, computerSystemIndex, subtree, path, service))
         {
             return;
         }
@@ -1516,8 +1495,8 @@ inline void setTrustedModuleRequiredToBootCallback(
 
     if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
     {
-        if (!indexMatchingSubTreeMapObjectPath(asyncResp, computerSystemIndex,
-                                               subtree, path, serv))
+        if (!systems_utils::indexMatchingSubTreeMapObjectPath(
+                asyncResp, computerSystemIndex, subtree, path, serv))
         {
             BMCWEB_LOG_DEBUG("TPM.Policy mapper error!");
             messages::internalError(asyncResp->res);
@@ -1618,8 +1597,8 @@ inline void setBootType(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     // Act on validated parameters
     BMCWEB_LOG_DEBUG("DBUS boot type: {}", bootTypeStr);
 
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "boot";
     setDbusProperty(asyncResp, "Boot/BootSourceOverrideMode",
                     "xyz.openbmc_project.Settings", path,
@@ -1677,8 +1656,8 @@ inline void setBootEnable(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     // Act on validated parameters
     BMCWEB_LOG_DEBUG("DBUS boot override enable: {}", bootOverrideEnable);
 
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "boot";
     setDbusProperty(asyncResp, "Boot/BootSourceOverrideEnabled",
                     "xyz.openbmc_project.Settings", path,
@@ -1742,8 +1721,8 @@ inline void setBootModeOrSource(
     BMCWEB_LOG_DEBUG("DBUS boot source: {}", bootSourceStr);
     BMCWEB_LOG_DEBUG("DBUS boot mode: {}", bootModeStr);
 
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "boot";
     setDbusProperty(asyncResp, "Boot/BootSourceOverrideTarget",
                     "xyz.openbmc_project.Settings", path,
@@ -1891,12 +1870,11 @@ inline void setStopBootOnFault(
         return;
     }
 
-    setDbusProperty(asyncResp, "Boot/StopBootOnFault",
-                    "xyz.openbmc_project.Settings",
-                    sdbusplus::message::object_path(
-                        "/xyz/openbmc_project/logging/settings"),
-                    "xyz.openbmc_project.Logging.Settings", "QuiesceOnHwError",
-                    *stopBootEnabled);
+    setDbusProperty(
+        asyncResp, "Boot/StopBootOnFault", "xyz.openbmc_project.Settings",
+        sdbusplus::object_path("/xyz/openbmc_project/logging/settings"),
+        "xyz.openbmc_project.Logging.Settings", "QuiesceOnHwError",
+        *stopBootEnabled);
 }
 
 /**
@@ -1934,8 +1912,8 @@ inline void setAutomaticRetry(
         return;
     }
 
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "auto_reboot";
     setDbusProperty(asyncResp, "Boot/AutomaticRetryConfig",
                     "xyz.openbmc_project.Settings", path,
@@ -1984,8 +1962,8 @@ inline void setPowerRestorePolicy(
         return;
     }
 
-    sdbusplus::message::object_path path("/xyz/openbmc_project/control/host" +
-                                         std::to_string(computerSystemIndex));
+    sdbusplus::object_path path("/xyz/openbmc_project/control/host" +
+                                std::to_string(computerSystemIndex));
     path /= "power_restore_policy";
     setDbusProperty(asyncResp, "PowerRestorePolicy",
                     "xyz.openbmc_project.Settings", path,
@@ -2290,7 +2268,7 @@ inline std::string validatePowerMode(
     }
     else
     {
-        messages::propertyValueNotInList(asyncResp->res, modeValue.dump(),
+        messages::propertyValueNotInList(asyncResp->res, modeValue,
                                          "PowerMode");
     }
     return mode;
@@ -2525,22 +2503,21 @@ inline void setWDTProperties(
             return;
         }
 
-        setDbusProperty(asyncResp, "HostWatchdogTimer/TimeoutAction",
-                        "xyz.openbmc_project.Watchdog",
-                        sdbusplus::message::object_path(
-                            "/xyz/openbmc_project/watchdog/host0"),
-                        "xyz.openbmc_project.State.Watchdog", "ExpireAction",
-                        wdtTimeOutActStr);
+        setDbusProperty(
+            asyncResp, "HostWatchdogTimer/TimeoutAction",
+            "xyz.openbmc_project.Watchdog",
+            sdbusplus::object_path("/xyz/openbmc_project/watchdog/host0"),
+            "xyz.openbmc_project.State.Watchdog", "ExpireAction",
+            wdtTimeOutActStr);
     }
 
     if (wdtEnable)
     {
-        setDbusProperty(asyncResp, "HostWatchdogTimer/FunctionEnabled",
-                        "xyz.openbmc_project.Watchdog",
-                        sdbusplus::message::object_path(
-                            "/xyz/openbmc_project/watchdog/host0"),
-                        "xyz.openbmc_project.State.Watchdog", "Enabled",
-                        *wdtEnable);
+        setDbusProperty(
+            asyncResp, "HostWatchdogTimer/FunctionEnabled",
+            "xyz.openbmc_project.Watchdog",
+            sdbusplus::object_path("/xyz/openbmc_project/watchdog/host0"),
+            "xyz.openbmc_project.State.Watchdog", "Enabled", *wdtEnable);
     }
 }
 
@@ -2846,7 +2823,7 @@ inline void handleComputerSystemCollectionGet(
     asyncResp->res.jsonValue["@odata.id"] = "/redfish/v1/Systems";
     asyncResp->res.jsonValue["Name"] = "Computer System Collection";
 
-    getSystemCollectionMembers(asyncResp);
+    systems_utils::getSystemCollectionMembers(asyncResp);
 }
 
 /**
@@ -2935,19 +2912,21 @@ inline void processComputerSystemResetActionPost(
 
     if (hostCommand)
     {
-        setDbusProperty(asyncResp, "Reset",
-                        getHostStateServiceName(computerSystemIndex),
-                        getHostStateObjectPath(computerSystemIndex),
-                        "xyz.openbmc_project.State.Host",
-                        "RequestedHostTransition", command);
+        setDbusProperty(
+            asyncResp, "Reset",
+            systems_utils::getHostStateServiceName(computerSystemIndex),
+            systems_utils::getHostStateObjectPath(computerSystemIndex),
+            "xyz.openbmc_project.State.Host", "RequestedHostTransition",
+            command);
     }
     else
     {
-        setDbusProperty(asyncResp, "Reset",
-                        getChassisStateServiceName(computerSystemIndex),
-                        getChassisStateObjectPath(computerSystemIndex),
-                        "xyz.openbmc_project.State.Chassis",
-                        "RequestedPowerTransition", command);
+        setDbusProperty(
+            asyncResp, "Reset",
+            systems_utils::getChassisStateServiceName(computerSystemIndex),
+            systems_utils::getChassisStateObjectPath(computerSystemIndex),
+            "xyz.openbmc_project.State.Chassis", "RequestedPowerTransition",
+            command);
     }
 }
 
@@ -2981,14 +2960,17 @@ inline void handleComputerSystemResetActionPost(
     }
 
     std::string resetType;
-    if (!json_util::readJsonAction(req, asyncResp->res, "ResetType", resetType))
+    std::optional<uint8_t> hostNumberOpt;
+    if (!json_util::readJsonAction(req, asyncResp->res, "ResetType", resetType,
+                                   "HostNumber", hostNumberOpt))
     {
         return;
     }
 
-    getComputerSystemIndex(asyncResp, systemName,
-                           std::bind_front(processComputerSystemResetActionPost,
-                                           asyncResp, resetType));
+    systems_utils::getComputerSystemIndex(
+        asyncResp, systemName, req, hostNumberOpt,
+        std::bind_front(processComputerSystemResetActionPost, asyncResp,
+                        resetType));
 }
 
 inline void handleComputerSystemHead(
@@ -3132,15 +3114,22 @@ inline void processComputerSystemGet(
             nlohmann::json::array_t({"KVMIP"});
     }
 
-    systems_utils::getValidSystemsPath(
-        asyncResp, systemName,
-        [asyncResp,
-         systemName](const std::optional<std::string>& validSystemsPath) {
-            if (validSystemsPath)
-            {
-                getLocationIndicatorActive(asyncResp, *validSystemsPath);
-            }
-        });
+    if constexpr (BMCWEB_REDFISH_USE_HARDCODED_SYSTEM_LOCATION_INDICATOR)
+    {
+        getSystemLocationIndicatorActive(asyncResp);
+    }
+    else
+    {
+        systems_utils::getValidSystemsPath(
+            asyncResp, systemName,
+            [asyncResp,
+             systemName](const std::optional<std::string>& validSystemsPath) {
+                if (validSystemsPath)
+                {
+                    getLocationIndicatorActive(asyncResp, *validSystemsPath);
+                }
+            });
+    }
 
     if constexpr (BMCWEB_REDFISH_ALLOW_DEPRECATED_INDICATORLED)
     {
@@ -3215,8 +3204,8 @@ inline void handleComputerSystemGet(
     }
 
     BMCWEB_LOG_DEBUG("requested system = {}", systemName);
-    getComputerSystemIndex(
-        asyncResp, systemName,
+    systems_utils::getComputerSystemIndex(
+        asyncResp, systemName, req, std::nullopt,
         std::bind_front(processComputerSystemGet, asyncResp, systemName));
 }
 
@@ -3313,20 +3302,28 @@ inline void processComputerSystemPatch(
 
     if (patchParams.locationIndicatorActive)
     {
-        systems_utils::getValidSystemsPath(
-            asyncResp, systemName,
-            [asyncResp, systemName,
-             locationIndicatorActive{*patchParams.locationIndicatorActive}](
-                const std::optional<std::string>& validSystemsPath) {
-                if (!validSystemsPath)
-                {
-                    messages::resourceNotFound(asyncResp->res, "Systems",
-                                               systemName);
-                    return;
-                }
-                setLocationIndicatorActive(asyncResp, *validSystemsPath,
-                                           locationIndicatorActive);
-            });
+        if constexpr (BMCWEB_REDFISH_USE_HARDCODED_SYSTEM_LOCATION_INDICATOR)
+        {
+            setSystemLocationIndicatorActive(
+                asyncResp, *patchParams.locationIndicatorActive);
+        }
+        else
+        {
+            systems_utils::getValidSystemsPath(
+                asyncResp, systemName,
+                [asyncResp, systemName,
+                 locationIndicatorActive{*patchParams.locationIndicatorActive}](
+                    const std::optional<std::string>& validSystemsPath) {
+                    if (!validSystemsPath)
+                    {
+                        messages::resourceNotFound(asyncResp->res, "Systems",
+                                                   systemName);
+                        return;
+                    }
+                    setLocationIndicatorActive(asyncResp, *validSystemsPath,
+                                               locationIndicatorActive);
+                });
+        }
     }
 
     if constexpr (BMCWEB_REDFISH_ALLOW_DEPRECATED_INDICATORLED)
@@ -3415,9 +3412,10 @@ inline void handleComputerSystemPatch(
         return;
     }
 
-    getComputerSystemIndex(asyncResp, systemName,
-                           std::bind_front(processComputerSystemPatch,
-                                           asyncResp, systemName, patchParams));
+    systems_utils::getComputerSystemIndex(
+        asyncResp, systemName, req, std::nullopt,
+        std::bind_front(processComputerSystemPatch, asyncResp, systemName,
+                        patchParams));
 }
 
 inline void handleSystemCollectionResetActionHead(
@@ -3530,10 +3528,10 @@ inline void getAllowedHostTransitions(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const uint64_t computerSystemIndex)
 {
-    sdbusplus::message::object_path path =
-        getHostStateObjectPath(computerSystemIndex);
+    sdbusplus::object_path path =
+        systems_utils::getHostStateObjectPath(computerSystemIndex);
     dbus::utility::getProperty<std::vector<std::string>>(
-        getHostStateServiceName(computerSystemIndex), path,
+        systems_utils::getHostStateServiceName(computerSystemIndex), path,
         "xyz.openbmc_project.State.Host", "AllowedHostTransitions",
         std::bind_front(afterGetAllowedHostTransitions, asyncResp));
 }
@@ -3578,9 +3576,98 @@ inline void handleSystemCollectionResetActionGet(
     asyncResp->res.jsonValue["Id"] = "ResetActionInfo";
 
     // Look to see if system defines AllowedHostTransitions
-    getComputerSystemIndex(
-        asyncResp, systemName,
+    systems_utils::getComputerSystemIndex(
+        asyncResp, systemName, req, std::nullopt,
         std::bind_front(getAllowedHostTransitions, asyncResp));
+}
+
+inline void handleMultiHostConfigPost(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+
+    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    uint16_t configValue = 0;
+    if (!json_util::readJsonAction(req, asyncResp->res, "Mode", configValue))
+    {
+        return;
+    }
+    if (configValue != 0 && configValue != 1)
+    {
+        messages::propertyValueNotInList(asyncResp->res, configValue, "Mode");
+        return;
+    }
+
+    sdbusplus::asio::setProperty(
+        *crow::connections::systemBus, "xyz.openbmc_project.Settings",
+        "/xyz/openbmc_project/control/HostMode",
+        "xyz.openbmc_project.Control.HostMode", "Mode", configValue,
+        [asyncResp](const boost::system::error_code& ec) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR("D-BUS response error {}", ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+            messages::success(asyncResp->res);
+        });
+}
+
+inline void handleMultiHostConfigGet(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    sdbusplus::asio::getProperty<uint16_t>(
+        *crow::connections::systemBus, "xyz.openbmc_project.Settings",
+        "/xyz/openbmc_project/control/HostMode",
+        "xyz.openbmc_project.Control.HostMode", "Mode",
+        [asyncResp](const boost::system::error_code& ec,
+                    const uint16_t multihostConfig) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR("D-BUS response error {}", ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+            asyncResp->res.jsonValue["Mode"] = multihostConfig;
+        });
 }
 
 /**
@@ -3627,5 +3714,15 @@ inline void requestRoutesSystems(App& app)
         .privileges(redfish::privileges::getActionInfo)
         .methods(boost::beast::http::verb::get)(std::bind_front(
             handleSystemCollectionResetActionGet, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/MultiHost/")
+        .privileges(redfish::privileges::postComputerSystem)
+        .methods(boost::beast::http::verb::post)(
+            std::bind_front(handleMultiHostConfigPost, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/MultiHost/")
+        .privileges(redfish::privileges::getComputerSystem)
+        .methods(boost::beast::http::verb::get)(
+            std::bind_front(handleMultiHostConfigGet, std::ref(app)));
 }
 } // namespace redfish

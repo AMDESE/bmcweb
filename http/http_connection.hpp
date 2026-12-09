@@ -22,6 +22,7 @@
 #include <boost/asio/error.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/error.hpp>
+#include <boost/asio/local/stream_protocol.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
 #include <boost/asio/ssl/verify_context.hpp>
@@ -69,6 +70,12 @@ constexpr uint64_t loggedOutPostBodyLimit = 4096U;
 
 constexpr uint32_t httpHeaderLimit = 8192U;
 
+enum class DeadlineTimerType
+{
+    Default,
+    Keepalive,
+};
+
 template <typename Adaptor, typename Handler>
 class Connection :
     public std::enable_shared_from_this<Connection<Adaptor, Handler>>
@@ -107,19 +114,10 @@ class Connection :
     Connection& operator=(Connection&&) = delete;
 
     bool tlsVerifyCallback(bool preverified,
-                           boost::asio::ssl::verify_context& ctx)
+                           boost::asio::ssl::verify_context& /*ctx*/)
     {
         BMCWEB_LOG_DEBUG("{} tlsVerifyCallback called with preverified {}",
                          logPtr(this), preverified);
-        if (preverified)
-        {
-            mtlsSession = verifyMtlsUser(ip, ctx);
-            if (mtlsSession)
-            {
-                BMCWEB_LOG_DEBUG("{} Generated TLS session: {}", logPtr(this),
-                                 mtlsSession->uniqueId);
-            }
-        }
         const persistent_data::AuthConfigMethods& c =
             persistent_data::SessionStore::getInstance().getAuthMethodsConfig();
         if (c.tlsStrict)
@@ -171,7 +169,7 @@ class Connection :
     {
         if (ec)
         {
-            BMCWEB_LOG_ERROR("Couldn't detect ssl ", ec);
+            BMCWEB_LOG_WARNING("Couldn't detect ssl ", ec);
             return;
         }
         BMCWEB_LOG_DEBUG("{} TLS was detected as {}", logPtr(this), isTls);
@@ -210,7 +208,7 @@ class Connection :
     {
         BMCWEB_LOG_DEBUG("{} Connection started, total {}", logPtr(this),
                          connectionCount);
-        if (connectionCount >= 200)
+        if (connectionCount > 200)
         {
             BMCWEB_LOG_CRITICAL("{} Max connection count exceeded.",
                                 logPtr(this));
@@ -226,7 +224,7 @@ class Connection :
             }
         }
 
-        startDeadline();
+        startDeadline(DeadlineTimerType::Default);
 
         readClientIp();
         boost::beast::async_detect_ssl(
@@ -242,10 +240,23 @@ class Connection :
         buffer.consume(bytesParsed);
         if (ec)
         {
-            BMCWEB_LOG_ERROR("{} SSL handshake failed", logPtr(this));
+            BMCWEB_LOG_WARNING("{} SSL handshake failed", logPtr(this));
             return;
         }
         BMCWEB_LOG_DEBUG("{} SSL handshake succeeded", logPtr(this));
+
+        if constexpr (BMCWEB_MUTUAL_TLS_AUTH)
+        {
+            BMCWEB_LOG_DEBUG(
+                "{} Establishing mTLS session after handshake, session reused: {}",
+                logPtr(this), SSL_session_reused(adaptor.native_handle()) != 0);
+            mtlsSession = verifyMtlsUser(ip, adaptor.native_handle());
+            if (mtlsSession != nullptr)
+            {
+                BMCWEB_LOG_DEBUG("{} Generated TLS session: {}", logPtr(this),
+                                 mtlsSession->uniqueId);
+            }
+        }
         // If http2 is enabled, negotiate the protocol
         if constexpr (BMCWEB_HTTP2)
         {
@@ -286,7 +297,7 @@ class Connection :
     {
         auto http2 = std::make_shared<HTTP2Connection<Adaptor, Handler>>(
             std::move(adaptor), handler, getCachedDateStr, httpType,
-            mtlsSession);
+            mtlsSession, ip);
         if (http2settings.empty())
         {
             http2->start();
@@ -324,7 +335,7 @@ class Connection :
 
         if (BMCWEB_HTTP2 && isH2c)
         {
-            std::string_view base64settings = req->req[field::http2_settings];
+            std::string_view base64settings = req->req["HTTP2-Settings"];
             if (utility::base64Decode<true>(base64settings, http2settings))
             {
                 res.result(boost::beast::http::status::switching_protocols);
@@ -440,11 +451,11 @@ class Connection :
         {
             return;
         }
-        std::string_view expected =
+        std::string_view expectedEtag =
             req->getHeaderValue(boost::beast::http::field::if_none_match);
-        if (!expected.empty())
+        if (!expectedEtag.empty())
         {
-            asyncResp->res.setExpectedHash(expected);
+            asyncResp->res.setExpectedEtag(expectedEtag);
         }
         handler->handle(req, asyncResp);
     }
@@ -506,9 +517,26 @@ class Connection :
 
     void readClientIp()
     {
-        boost::system::error_code ec;
+        if constexpr (std::is_same_v<Adaptor, boost::asio::ip::tcp::socket>)
+        {
+            readClientIpFromTcpSocket();
+        }
+        else
+        {
+            BMCWEB_LOG_DEBUG("Not tcp socket, skipping readClientIp");
+        }
+    }
 
-        boost::asio::ip::tcp::endpoint endpoint =
+    void disableAuth()
+    {
+        authenticationEnabled = false;
+    }
+
+  private:
+    void readClientIpFromTcpSocket()
+    {
+        boost::system::error_code ec;
+        auto endpoint =
             boost::beast::get_lowest_layer(adaptor).remote_endpoint(ec);
 
         if (ec)
@@ -522,12 +550,6 @@ class Connection :
         ip = endpoint.address();
     }
 
-    void disableAuth()
-    {
-        authenticationEnabled = false;
-    }
-
-  private:
     uint64_t getContentLengthLimit()
     {
         if constexpr (!BMCWEB_INSECURE_DISABLE_AUTH)
@@ -636,6 +658,13 @@ class Connection :
                 ip, res, method, value.base(), mtlsSession);
         }
 
+        if (!handleContentLengthError())
+        {
+            return;
+        }
+
+        parse.body_limit(getContentLengthLimit());
+
         std::string_view expect = value[boost::beast::http::field::expect];
         if (bmcweb::asciiIEquals(expect, "100-continue"))
         {
@@ -643,13 +672,6 @@ class Connection :
             doWrite();
             return;
         }
-
-        if (!handleContentLengthError())
-        {
-            return;
-        }
-
-        parse.body_limit(getContentLengthLimit());
 
         if (parse.is_done())
         {
@@ -663,6 +685,9 @@ class Connection :
     void doReadHeaders()
     {
         BMCWEB_LOG_DEBUG("{} doReadHeaders", logPtr(this));
+
+        startDeadline(DeadlineTimerType::Keepalive);
+
         if (!parser)
         {
             BMCWEB_LOG_CRITICAL("Parser was not initialized.");
@@ -687,10 +712,10 @@ class Connection :
 
     void afterRead(const std::shared_ptr<self_type>& /*self*/,
                    const boost::system::error_code& ec,
-                   std::size_t bytesTransferred)
+                   std::size_t /*bytesTransferred*/)
     {
-        BMCWEB_LOG_DEBUG("{} async_read_some {} Bytes", logPtr(this),
-                         bytesTransferred);
+        // BMCWEB_LOG_DEBUG("{} async_read_some {} Bytes", logPtr(this),
+        //                  bytesTransferred);
 
         if (ec)
         {
@@ -743,13 +768,13 @@ class Connection :
 
     void doRead()
     {
-        BMCWEB_LOG_DEBUG("{} doRead", logPtr(this));
+        // BMCWEB_LOG_DEBUG("{} doRead", logPtr(this));
         if (!parser)
         {
             return;
         }
         auto& parse = *parser;
-        startDeadline();
+        startDeadline(DeadlineTimerType::Default);
         if (httpType == HttpType::HTTP)
         {
             boost::beast::http::async_read_some(
@@ -794,6 +819,7 @@ class Connection :
         if (ec)
         {
             BMCWEB_LOG_DEBUG("{} from write(2)", logPtr(this));
+            gracefulClose();
             return;
         }
 
@@ -841,7 +867,7 @@ class Connection :
         }
         res.preparePayload(urlView);
 
-        startDeadline();
+        startDeadline(DeadlineTimerType::Default);
         if (httpType == HttpType::HTTP)
         {
             boost::beast::async_write(
@@ -863,6 +889,7 @@ class Connection :
     void cancelDeadlineTimer()
     {
         timer.cancel();
+        timerStarted = false;
     }
 
     void afterTimerWait(const std::weak_ptr<self_type>& weakSelf,
@@ -893,7 +920,7 @@ class Connection :
         {
             if (ec == boost::asio::error::operation_aborted)
             {
-                BMCWEB_LOG_DEBUG("{} Timer canceled", logPtr(self.get()));
+                // BMCWEB_LOG_DEBUG("{} Timer canceled", logPtr(self.get()));
                 return;
             }
             BMCWEB_LOG_CRITICAL("{} Timer failed {}", logPtr(self.get()), ec);
@@ -905,7 +932,7 @@ class Connection :
         self->hardClose();
     }
 
-    void startDeadline()
+    void startDeadline(DeadlineTimerType timerType)
     {
         // Timer is already started so no further action is required.
         if (timerStarted)
@@ -913,7 +940,15 @@ class Connection :
             return;
         }
 
-        std::chrono::seconds timeout(15);
+        int timeoutDurationSeconds = 15;
+        if (timerType == DeadlineTimerType::Keepalive)
+        {
+            // if we're waiting for future requests while idle in keepalive,
+            // allow up to 15 minutes of delay
+            timeoutDurationSeconds = 15 * 60;
+        }
+
+        std::chrono::seconds timeout(timeoutDurationSeconds);
 
         std::weak_ptr<Connection<Adaptor, Handler>> weakSelf = weak_from_this();
         timer.expires_after(timeout);
@@ -921,7 +956,7 @@ class Connection :
                                          weak_from_this()));
 
         timerStarted = true;
-        BMCWEB_LOG_DEBUG("{} timer started", logPtr(this));
+        // BMCWEB_LOG_DEBUG("{} timer started", logPtr(this));
     }
 
     bool authenticationEnabled = !BMCWEB_INSECURE_DISABLE_AUTH;

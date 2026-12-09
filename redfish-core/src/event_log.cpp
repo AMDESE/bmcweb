@@ -6,16 +6,17 @@
 #include "logging.hpp"
 #include "registries.hpp"
 #include "str_utility.hpp"
+#include "utils/time_utils.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
-#include <iomanip>
+#include <format>
+#include <optional>
 #include <span>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,33 +28,35 @@ namespace redfish
 namespace event_log
 {
 
-bool getUniqueEntryID(const std::string& logEntry, std::string& entryID)
+bool getUniqueEntryID(UniqueEntryIDState& state, const std::string& logEntry,
+                      std::string& entryID)
 {
-    static time_t prevTs = 0;
-    static int index = 0;
+    // Extract the timestamp up to the first space for such entries
+    // 2026-10-14T03:21:09.936292+00:00 OpenBMC.0.1.ServiceFailure,phosphor-pid-control.service
+    std::string entryDate = logEntry.substr(0, logEntry.find(' '));
 
     // Get the entry timestamp
-    std::time_t curTs = 0;
-    std::tm timeStruct = {};
-    std::istringstream entryStream(logEntry);
-    if (entryStream >> std::get_time(&timeStruct, "%Y-%m-%dT%H:%M:%S"))
+    std::optional<time_utils::usSinceEpoch> curTs =
+        time_utils::dateStringToEpoch(entryDate);
+    if (!curTs)
     {
-        curTs = std::mktime(&timeStruct);
-        if (curTs == -1)
-        {
-            return false;
-        }
+        return false;
     }
+    using std::chrono::floor;
+    // Convert to seconds.  Journal doesn't give sub-seconds resolution (yet)
+    // so this should be no op.
+    std::chrono::seconds curTsSec = floor<std::chrono::seconds>(*curTs);
+    std::chrono::sys_seconds curTsSys(curTsSec);
     // If the timestamp isn't unique, increment the index
-    index = (curTs == prevTs) ? index + 1 : 0;
+    state.index = (curTsSys == state.prevTs) ? state.index + 1 : 0;
 
     // Save the timestamp
-    prevTs = curTs;
+    state.prevTs = curTsSys;
 
-    entryID = std::to_string(curTs);
-    if (index > 0)
+    entryID = std::to_string(curTsSys.time_since_epoch().count());
+    if (state.index > 0)
     {
-        entryID += "_" + std::to_string(index);
+        entryID += "_" + std::to_string(state.index);
     }
     return true;
 }
@@ -115,14 +118,31 @@ int formatEventLogEntry(uint64_t eventId, const std::string& logEntryID,
                         std::string timestamp, const std::string& customText,
                         nlohmann::json::object_t& logEntryJson)
 {
-    // Get the Message from the MessageRegistry
-    const registries::Message* message = registries::getMessage(messageID);
+    std::optional<registries::MessageId> msgComponents =
+        registries::getMessageComponents(messageID);
+    if (msgComponents == std::nullopt)
+    {
+        BMCWEB_LOG_DEBUG("Could not get Message components");
+        return -1;
+    }
+
+    std::optional<registries::RegistryEntryRef> registry =
+        registries::getRegistryFromPrefix(msgComponents->registryName);
+    if (!registry)
+    {
+        BMCWEB_LOG_DEBUG("Could not get registry from prefix");
+        return -1;
+    }
+
+    // Get the Message from the MessageKey and RegistryEntries
+    const registries::Message* message = registries::getMessageFromRegistry(
+        msgComponents->messageKey, registry->get().entries);
 
     if (message == nullptr)
     {
         BMCWEB_LOG_DEBUG(
-            "{}: could not find messageID '{}' for log entry {} in registry",
-            __func__, messageID, logEntryID);
+            "Could not find MessageKey '{}' for log entry {} in registry",
+            msgComponents->messageKey, logEntryID);
         return -1;
     }
 
@@ -130,8 +150,7 @@ int formatEventLogEntry(uint64_t eventId, const std::string& logEntryID,
         redfish::registries::fillMessageArgs(messageArgs, message->message);
     if (msg.empty())
     {
-        BMCWEB_LOG_DEBUG("{}: message is empty after filling fillMessageArgs",
-                         __func__);
+        BMCWEB_LOG_DEBUG("Message is empty after filling fillMessageArgs");
         return -1;
     }
 
@@ -145,12 +164,17 @@ int formatEventLogEntry(uint64_t eventId, const std::string& logEntryID,
         timestamp.erase(dot, plus - dot);
     }
 
+    const unsigned int& versionMajor = registry->get().header.versionMajor;
+    const unsigned int& versionMinor = registry->get().header.versionMinor;
+
     // Fill in the log entry with the gathered data
     logEntryJson["EventId"] = std::to_string(eventId);
 
     logEntryJson["Severity"] = message->messageSeverity;
     logEntryJson["Message"] = std::move(msg);
-    logEntryJson["MessageId"] = messageID;
+    logEntryJson["MessageId"] =
+        std::format("{}.{}.{}.{}", msgComponents->registryName, versionMajor,
+                    versionMinor, msgComponents->messageKey);
     logEntryJson["MessageArgs"] = messageArgs;
     logEntryJson["EventTimestamp"] = std::move(timestamp);
     logEntryJson["Context"] = customText;

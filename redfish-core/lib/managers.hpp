@@ -22,6 +22,7 @@
 #include "redfish_util.hpp"
 #include "registries/privilege_registry.hpp"
 #include "utils/dbus_utils.hpp"
+#include "utils/etag_utils.hpp"
 #include "utils/json_utils.hpp"
 #include "utils/manager_utils.hpp"
 #include "utils/sw_utils.hpp"
@@ -41,8 +42,10 @@
 #include <sdbusplus/message/native_types.hpp>
 #include <sdbusplus/unpack_properties.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <functional>
 #include <map>
@@ -56,6 +59,35 @@
 namespace redfish
 {
 
+inline void handleSetLocationIndicatorActive(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    bool locationIndicatorActive, const std::string& managerId,
+    const boost::system::error_code& ec, const std::string& managerPath,
+    const dbus::utility::MapperServiceMap& /*serviceMap*/)
+{
+    if (ec)
+    {
+        if (ec == boost::system::errc::io_error)
+        {
+            // Not found
+            BMCWEB_LOG_WARNING("Manager {} not found", managerId);
+            messages::resourceNotFound(asyncResp->res, "Manager", managerId);
+            return;
+        }
+        BMCWEB_LOG_ERROR("D-Bus response error {}", ec.value());
+        messages::internalError(asyncResp->res);
+        return;
+    }
+    if (managerPath.empty())
+    {
+        BMCWEB_LOG_WARNING("Manager {} not found", managerId);
+        messages::resourceNotFound(asyncResp->res, "Manager", managerId);
+        return;
+    }
+
+    setLocationIndicatorActive(asyncResp, managerPath, locationIndicatorActive);
+}
+
 /**
  * Set the locationIndicatorActive.
  *
@@ -68,18 +100,8 @@ inline void setLocationIndicatorActiveState(
 {
     manager_utils::getValidManagerPath(
         asyncResp, managerId,
-        [asyncResp, locationIndicatorActive](
-            const std::string& managerPath,
-            const dbus::utility::MapperServiceMap& serviceMap) {
-            if (managerPath.empty() || serviceMap.size() != 1)
-            {
-                BMCWEB_LOG_DEBUG("Error getting bmc D-Bus object!");
-                messages::internalError(asyncResp->res);
-                return;
-            }
-            setLocationIndicatorActive(asyncResp, managerPath,
-                                       locationIndicatorActive);
-        });
+        std::bind_front(handleSetLocationIndicatorActive, asyncResp,
+                        locationIndicatorActive, managerId));
 }
 
 inline std::string getBMCUpdateServiceName()
@@ -100,6 +122,34 @@ inline std::string getBMCUpdateServicePath()
     return "/xyz/openbmc_project/software";
 }
 
+inline void flushPersistentSessions()
+{
+    persistent_data::SessionStore::getInstance().applySessionTimeouts();
+    if (persistent_data::SessionStore::getInstance().needsWrite())
+    {
+        persistent_data::getConfig().writeData();
+    }
+}
+
+inline void setBMCTransition(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& transitionValue)
+{
+    sdbusplus::asio::setProperty(
+        *crow::connections::systemBus, "xyz.openbmc_project.State.BMC",
+        "/xyz/openbmc_project/state/bmc0", "xyz.openbmc_project.State.BMC",
+        "RequestedBMCTransition", transitionValue,
+        [asyncResp](const boost::system::error_code& ec) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR("Bad D-Bus request error: {}", ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+            messages::success(asyncResp->res);
+        });
+}
+
 /**
  * Function reboots the BMC.
  *
@@ -108,55 +158,20 @@ inline std::string getBMCUpdateServicePath()
 inline void doBMCGracefulRestart(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
 {
-    const char* processName = "xyz.openbmc_project.State.BMC";
-    const char* objectPath = "/xyz/openbmc_project/state/bmc0";
-    const char* interfaceName = "xyz.openbmc_project.State.BMC";
-    const std::string& propertyValue =
-        "xyz.openbmc_project.State.BMC.Transition.Reboot";
-    const char* destProperty = "RequestedBMCTransition";
+    // Persist sessions before reboot so web UI login survives BMC reset.
+    flushPersistentSessions();
 
-    // Create the D-Bus variant for D-Bus call.
-    sdbusplus::asio::setProperty(
-        *crow::connections::systemBus, processName, objectPath, interfaceName,
-        destProperty, propertyValue,
-        [asyncResp](const boost::system::error_code& ec) {
-            // Use "Set" method to set the property value.
-            if (ec)
-            {
-                BMCWEB_LOG_DEBUG("[Set] Bad D-Bus request error: {}", ec);
-                messages::internalError(asyncResp->res);
-                return;
-            }
-
-            messages::success(asyncResp->res);
-        });
+    setBMCTransition(asyncResp,
+                     "xyz.openbmc_project.State.BMC.Transition.Reboot");
 }
 
 inline void doBMCForceRestart(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
 {
-    const char* processName = "xyz.openbmc_project.State.BMC";
-    const char* objectPath = "/xyz/openbmc_project/state/bmc0";
-    const char* interfaceName = "xyz.openbmc_project.State.BMC";
-    const std::string& propertyValue =
-        "xyz.openbmc_project.State.BMC.Transition.HardReboot";
-    const char* destProperty = "RequestedBMCTransition";
+    flushPersistentSessions();
 
-    // Create the D-Bus variant for D-Bus call.
-    sdbusplus::asio::setProperty(
-        *crow::connections::systemBus, processName, objectPath, interfaceName,
-        destProperty, propertyValue,
-        [asyncResp](const boost::system::error_code& ec) {
-            // Use "Set" method to set the property value.
-            if (ec)
-            {
-                BMCWEB_LOG_DEBUG("[Set] Bad D-Bus request error: {}", ec);
-                messages::internalError(asyncResp->res);
-                return;
-            }
-
-            messages::success(asyncResp->res);
-        });
+    setBMCTransition(asyncResp,
+                     "xyz.openbmc_project.State.BMC.Transition.HardReboot");
 }
 
 /**
@@ -256,6 +271,15 @@ inline void handleManagerResetToDefaultsAction(
                          resetType.value_or(""));
         messages::actionParameterNotSupported(
             asyncResp->res, resetType.value_or(""), "ResetType");
+        return;
+    }
+
+    /* Reset AMD u-boot variables; factory reset does not wipe that partition. */
+    int systemRet = system("/usr/sbin/fw_setenv -s /etc/uboot_defenv ");
+    if (systemRet == -1)
+    {
+        BMCWEB_LOG_ERROR("Failed to clear u-boot configurations");
+        messages::internalError(asyncResp->res);
         return;
     }
 
@@ -408,7 +432,7 @@ inline void setActiveFirmwareImage(
     std::string firmwareId = runningFirmwareTarget.substr(idPos);
 
     // Make sure the image is valid before setting priority
-    sdbusplus::message::object_path objPath("/xyz/openbmc_project/software");
+    sdbusplus::object_path objPath("/xyz/openbmc_project/software");
     dbus::utility::getManagedObjects(
         getBMCUpdateServiceName(), objPath,
         [asyncResp, firmwareId, runningFirmwareTarget](
@@ -538,6 +562,45 @@ inline void setDateTime(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
         interactive);
 }
 
+inline void getTimeZoneName(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
+{
+    BMCWEB_LOG_DEBUG("Get time zone name");
+
+    dbus::utility::getProperty<std::string>(
+        "org.freedesktop.timedate1", "/org/freedesktop/timedate1",
+        "org.freedesktop.timedate1", "Timezone",
+        [asyncResp](const boost::system::error_code& ec,
+                    const std::string& timeZone) {
+            if (ec)
+            {
+                BMCWEB_LOG_DEBUG("DBUS response error for Timezone: {}", ec);
+                return;
+            }
+            asyncResp->res.jsonValue["TimeZoneName"] = timeZone;
+        });
+}
+
+inline void setTimeZoneName(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+                            const std::string& timeZoneName)
+{
+    BMCWEB_LOG_DEBUG("Set time zone: {}", timeZoneName);
+
+    bool interactive = false;
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code& ec) {
+            if (ec)
+            {
+                BMCWEB_LOG_DEBUG(
+                    "Failed to set time zone. DBUS response error: {}", ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+            asyncResp->res.result(boost::beast::http::status::no_content);
+        },
+        "org.freedesktop.timedate1", "/org/freedesktop/timedate1",
+        "org.freedesktop.timedate1", "SetTimezone", timeZoneName, interactive);
+}
+
 inline void checkForQuiesced(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
 {
@@ -619,14 +682,61 @@ inline void getPhysicalAssets(
 }
 
 inline void getManagerData(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
-                           const std::string& managerId,
+                           const boost::system::error_code& ec,
                            const std::string& managerPath,
                            const dbus::utility::MapperServiceMap& serviceMap)
+
 {
-    if (managerPath.empty() || serviceMap.size() != 1)
+    if (ec)
     {
-        BMCWEB_LOG_DEBUG("Error getting bmc D-Bus object!");
-        messages::internalError(asyncResp->res);
+        BMCWEB_LOG_DEBUG("D-Bus response error on GetSubTree {}", ec);
+        return;
+    }
+    if (managerPath.empty() || serviceMap.empty())
+    {
+        BMCWEB_LOG_DEBUG("Can't find bmc D-Bus object!");
+        return;
+    }
+
+    for (const auto& [connectionName, interfaces] : serviceMap)
+    {
+        for (const auto& interfaceName : interfaces)
+        {
+            if (interfaceName ==
+                "xyz.openbmc_project.Inventory.Decorator.Asset")
+            {
+                dbus::utility::getAllProperties(
+                    *crow::connections::systemBus, connectionName, managerPath,
+                    "xyz.openbmc_project.Inventory.Decorator.Asset",
+                    std::bind_front(getPhysicalAssets, asyncResp));
+            }
+            else if (interfaceName ==
+                     "xyz.openbmc_project.Inventory.Decorator.LocationCode")
+            {
+                getLocation(asyncResp, connectionName, managerPath);
+            }
+            else if (interfaceName ==
+                     "xyz.openbmc_project.Association.Definitions")
+            {
+                getLocationIndicatorActive(asyncResp, managerPath);
+            }
+        }
+    }
+}
+
+inline void handleManagerGet(
+    App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& managerId)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+
+    if (managerId != BMCWEB_REDFISH_MANAGER_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "Manager", managerId);
         return;
     }
 
@@ -643,7 +753,22 @@ inline void getManagerData(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     asyncResp->res.jsonValue["ManagerType"] = manager::ManagerType::BMC;
     asyncResp->res.jsonValue["UUID"] = systemd_utils::getUuid();
     asyncResp->res.jsonValue["ServiceEntryPointUUID"] = uuid;
-    asyncResp->res.jsonValue["Model"] = "OpenBmc"; // TODO(ed), get model
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code& ec,
+                    const std::string& socId) {
+            if (ec)
+            {
+                BMCWEB_LOG_ERROR("Failed to read soc_id from U-Boot env: {}",
+                                 ec);
+                asyncResp->res.jsonValue["Model"] = "OpenBMC";
+                return;
+            }
+            asyncResp->res.jsonValue["Model"] = socId;
+        },
+        "xyz.openbmc_project.U_Boot.Environment.Manager",
+        "/xyz/openbmc_project/u_boot/environment/mgr",
+        "xyz.openbmc_project.U_Boot.Environment.Manager", "Read",
+        std::string("soc_id"));
 
     asyncResp->res.jsonValue["LogServices"]["@odata.id"] =
         boost::urls::format("/redfish/v1/Managers/{}/LogServices", managerId);
@@ -689,6 +814,8 @@ inline void getManagerData(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     asyncResp->res.jsonValue["DateTimeLocalOffset"] =
         redfishDateTimeOffset.second;
 
+    getTimeZoneName(asyncResp);
+
     if constexpr (BMCWEB_KVM)
     {
         // Fill in GraphicalConsole info
@@ -704,8 +831,8 @@ inline void getManagerData(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
 
         nlohmann::json::array_t managerForServers;
         nlohmann::json::object_t manager;
-        manager["@odata.id"] = std::format("/redfish/v1/Systems/{}",
-                                           BMCWEB_REDFISH_SYSTEM_URI_NAME);
+        manager["@odata.id"] = boost::urls::format(
+            "/redfish/v1/Systems/{}", BMCWEB_REDFISH_SYSTEM_URI_NAME);
         managerForServers.emplace_back(std::move(manager));
 
         asyncResp->res.jsonValue["Links"]["ManagerForServers"] =
@@ -760,51 +887,10 @@ inline void getManagerData(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
             checkForQuiesced(asyncResp);
         });
 
-    for (const auto& [connectionName, interfaces] : serviceMap)
-    {
-        for (const auto& interfaceName : interfaces)
-        {
-            if (interfaceName ==
-                "xyz.openbmc_project.Inventory.Decorator.Asset")
-            {
-                dbus::utility::getAllProperties(
-                    *crow::connections::systemBus, connectionName, managerPath,
-                    "xyz.openbmc_project.Inventory.Decorator.Asset",
-                    std::bind_front(getPhysicalAssets, asyncResp));
-            }
-            else if (interfaceName ==
-                     "xyz.openbmc_project.Inventory.Decorator.LocationCode")
-            {
-                getLocation(asyncResp, connectionName, managerPath);
-            }
-            else if (interfaceName ==
-                     "xyz.openbmc_project.Association.Definitions")
-            {
-                getLocationIndicatorActive(asyncResp, managerPath);
-            }
-        }
-    }
-}
-
-inline void handleManagerGet(
-    App& app, const crow::Request& req,
-    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
-    const std::string& managerId)
-{
-    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
-    {
-        return;
-    }
-
-    if (managerId != BMCWEB_REDFISH_MANAGER_URI_NAME)
-    {
-        messages::resourceNotFound(asyncResp->res, "Manager", managerId);
-        return;
-    }
-
     manager_utils::getValidManagerPath(
-        asyncResp, managerId,
-        std::bind_front(getManagerData, asyncResp, managerId));
+        asyncResp, managerId, std::bind_front(getManagerData, asyncResp));
+
+    etag_utils::setEtagOmitDateTimeHandler(asyncResp);
 
     RedfishService::getInstance(app).handleSubRoute(req, asyncResp);
 }
@@ -827,6 +913,7 @@ inline void handleManagerPatch(
 
     std::optional<std::string> activeSoftwareImageOdataId;
     std::optional<std::string> datetime;
+    std::optional<std::string> timeZoneName;
     std::optional<bool> locationIndicatorActive;
     std::optional<nlohmann::json::object_t> pidControllers;
     std::optional<nlohmann::json::object_t> fanControllers;
@@ -848,7 +935,8 @@ inline void handleManagerPatch(
             "Oem/OpenBmc/Fan/Profile", profile,               //
             "Oem/OpenBmc/Fan/StepwiseControllers",
             stepwiseControllers,                              //
-            "ServiceIdentification", serviceIdentification    //
+            "ServiceIdentification", serviceIdentification,   //
+            "TimeZoneName", timeZoneName                      //
             ))
     {
         return;
@@ -862,6 +950,11 @@ inline void handleManagerPatch(
     if (datetime)
     {
         setDateTime(asyncResp, *datetime);
+    }
+
+    if (timeZoneName)
+    {
+        setTimeZoneName(asyncResp, *timeZoneName);
     }
 
     if (locationIndicatorActive)

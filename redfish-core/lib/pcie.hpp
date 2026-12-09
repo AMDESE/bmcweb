@@ -6,6 +6,7 @@
 
 #include "bmcweb_config.h"
 
+#include "amd_host_inventory.hpp"
 #include "app.hpp"
 #include "async_resp.hpp"
 #include "dbus_utility.hpp"
@@ -17,6 +18,7 @@
 #include "logging.hpp"
 #include "query.hpp"
 #include "registries/privilege_registry.hpp"
+#include "utils/asset_utils.hpp"
 #include "utils/dbus_utils.hpp"
 #include "utils/pcie_util.hpp"
 
@@ -24,16 +26,20 @@
 
 #include <boost/beast/http/field.hpp>
 #include <boost/beast/http/verb.hpp>
+#include <boost/system/error_code.hpp>
 #include <boost/url/format.hpp>
 #include <sdbusplus/unpack_properties.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,13 +51,17 @@
 namespace redfish
 {
 
-static constexpr const char* inventoryPath = "/xyz/openbmc_project/inventory";
-static constexpr std::array<std::string_view, 1> pcieDeviceInterface = {
-    "xyz.openbmc_project.Inventory.Item.PCIeDevice"};
-static constexpr std::array<std::string_view, 1> pcieSlotInterface = {
-    "xyz.openbmc_project.Inventory.Item.PCIeSlot"};
+static inline std::string toUpperCase(const std::string& input)
+{
+    std::string result = input;
+    std::transform(result.begin(), result.end(), result.begin(),
+                   [](unsigned char c) { return std::toupper(c); });
+    return result;
+}
+using InnerMap = std::map<std::string, std::variant<int64_t, std::string>>;
+using OuterMap = std::map<std::string, InnerMap>;
 
-inline void handlePCIeDevicePath(
+static inline void handlePCIeDevicePath(
     const std::string& pcieDeviceId,
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const dbus::utility::MapperGetSubTreePathsResponse& pcieDevicePaths,
@@ -61,13 +71,14 @@ inline void handlePCIeDevicePath(
 {
     for (const std::string& pcieDevicePath : pcieDevicePaths)
     {
-        std::string pciecDeviceName =
-            sdbusplus::message::object_path(pcieDevicePath).filename();
-        if (pciecDeviceName.empty() || pciecDeviceName != pcieDeviceId)
+        std::string pcieDeviceName =
+            sdbusplus::object_path(pcieDevicePath).filename();
+        if (pcieDeviceName.empty() || pcieDeviceName != pcieDeviceId)
         {
             continue;
         }
-
+        static constexpr std::array<std::string_view, 1> pcieDeviceInterface = {
+            "xyz.openbmc_project.Inventory.Item.PCIeDevice"};
         dbus::utility::getDbusObject(
             pcieDevicePath, pcieDeviceInterface,
             [pcieDevicePath, asyncResp,
@@ -92,10 +103,16 @@ inline void getValidPCIeDevicePath(
     const std::string& pcieDeviceId,
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const std::function<void(const std::string& pcieDevicePath,
-                             const std::string& service)>& callback)
+                             const std::string& service)>& callback,
+    const std::string& subtreeRoot = "/xyz/openbmc_project/inventory")
 {
+    static constexpr std::array<std::string_view, 1> pcieDeviceInterface = {
+        "xyz.openbmc_project.Inventory.Item.PCIeDevice"};
+
+    // AMD HPAR (2x1P): subtreeRoot scopes the search to the resolved host.
+    // Defaults to the inventory root so 1P/2P behaviour is unchanged.
     dbus::utility::getSubTreePaths(
-        inventoryPath, 0, pcieDeviceInterface,
+        subtreeRoot, 0, pcieDeviceInterface,
         [pcieDeviceId, asyncResp,
          callback](const boost::system::error_code& ec,
                    const dbus::utility::MapperGetSubTreePathsResponse&
@@ -135,6 +152,15 @@ inline void handlePCIeDeviceCollectionGet(
         return;
     }
 
+    // AMD HPAR (2x1P): resolve the target host (explicit ?HostNumber ->
+    // source vNIC -> host0) and scope the listing to that host. host0 keeps the
+    // original inventory root, so 1P/2P output is unchanged.
+    uint8_t hostNumber = 0;
+    if (!redfish::amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
+    {
+        return;
+    }
+
     asyncResp->res.addHeader(boost::beast::http::field::link,
                              "</redfish/v1/JsonSchemas/PCIeDeviceCollection/"
                              "PCIeDeviceCollection.json>; rel=describedby");
@@ -145,8 +171,9 @@ inline void handlePCIeDeviceCollectionGet(
     asyncResp->res.jsonValue["Name"] = "PCIe Device Collection";
     asyncResp->res.jsonValue["Description"] = "Collection of PCIe Devices";
 
-    pcie_util::getPCIeDeviceList(asyncResp,
-                                 nlohmann::json::json_pointer("/Members"));
+    pcie_util::getPCIeDeviceList(
+        asyncResp, nlohmann::json::json_pointer("/Members"),
+        redfish::amd_hpar::hostInventoryRoot(hostNumber));
 }
 
 inline void requestRoutesSystemPCIeDeviceCollection(App& app)
@@ -158,6 +185,66 @@ inline void requestRoutesSystemPCIeDeviceCollection(App& app)
         .privileges(redfish::privileges::getPCIeDeviceCollection)
         .methods(boost::beast::http::verb::get)(
             std::bind_front(handlePCIeDeviceCollectionGet, std::ref(app)));
+}
+
+inline void afterGetAssociatedSubTreePaths(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const boost::system::error_code& ec,
+    const dbus::utility::MapperGetSubTreePathsResponse& processorPaths)
+{
+    if (ec)
+    {
+        if (ec.value() == EBADR)
+        {
+            BMCWEB_LOG_DEBUG("No processor association found");
+            return;
+        }
+        BMCWEB_LOG_ERROR("DBUS response error {}", ec.value());
+        messages::internalError(asyncResp->res);
+        return;
+    }
+
+    if (processorPaths.empty())
+    {
+        BMCWEB_LOG_DEBUG("No association found for processor");
+        return;
+    }
+
+    nlohmann::json& processorList =
+        asyncResp->res.jsonValue["Links"]["Processors"];
+    for (const std::string& processorPath : processorPaths)
+    {
+        std::string processorName =
+            sdbusplus::object_path(processorPath).filename();
+        if (processorName.empty())
+        {
+            continue;
+        }
+
+        nlohmann::json item = nlohmann::json::object();
+        item["@odata.id"] =
+            boost::urls::format("/redfish/v1/Systems/{}/Processors/{}",
+                                BMCWEB_REDFISH_SYSTEM_URI_NAME, processorName);
+        processorList.emplace_back(std::move(item));
+    }
+
+    asyncResp->res.jsonValue["Links"]["Processors@odata.count"] =
+        processorList.size();
+}
+
+inline void linkAssociatedProcessor(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& pcieDevicePath)
+{
+    constexpr std::array<std::string_view, 2> processorInterfaces = {
+        "xyz.openbmc_project.Inventory.Item.Cpu",
+        "xyz.openbmc_project.Inventory.Item.Accelerator"};
+
+    dbus::utility::getAssociatedSubTreePaths(
+        pcieDevicePath + "/connected_to",
+        sdbusplus::object_path("/xyz/openbmc_project/inventory"), 0,
+        processorInterfaces,
+        std::bind_front(afterGetAssociatedSubTreePaths, asyncResp));
 }
 
 inline void addPCIeSlotProperties(
@@ -231,9 +318,11 @@ inline void getPCIeDeviceSlotPath(
     std::function<void(const std::string& pcieDeviceSlot)>&& callback)
 {
     std::string associationPath = pcieDevicePath + "/contained_by";
+    sdbusplus::object_path path("/xyz/openbmc_project/inventory");
+    static constexpr std::array<std::string_view, 1> pcieSlotInterface = {
+        "xyz.openbmc_project.Inventory.Item.PCIeSlot"};
     dbus::utility::getAssociatedSubTreePaths(
-        associationPath, sdbusplus::message::object_path(inventoryPath), 0,
-        pcieSlotInterface,
+        associationPath, path, 0, pcieSlotInterface,
         [callback = std::move(callback), asyncResp, pcieDevicePath](
             const boost::system::error_code& ec,
             const dbus::utility::MapperGetSubTreePathsResponse& endpoints) {
@@ -299,6 +388,8 @@ inline void afterGetPCIeDeviceSlotPath(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const std::string& pcieDeviceSlot)
 {
+    static constexpr std::array<std::string_view, 1> pcieSlotInterface = {
+        "xyz.openbmc_project.Inventory.Item.PCIeSlot"};
     dbus::utility::getDbusObject(
         pcieDeviceSlot, pcieSlotInterface,
         [asyncResp,
@@ -409,14 +500,24 @@ inline void getPCIeDeviceAsset(
                 asyncResp->res.jsonValue["Model"] = *model;
             }
 
-            if (partNumber != nullptr)
+            if (partNumber != nullptr && !partNumber->empty() &&
+                *partNumber != "Not Available")
             {
                 asyncResp->res.jsonValue["PartNumber"] = *partNumber;
             }
+            else
+            {
+                messages::propertyNotUpdated(asyncResp->res, "PartNumber");
+            }
 
-            if (serialNumber != nullptr)
+            if (serialNumber != nullptr && !serialNumber->empty() &&
+                *serialNumber != "Not Available")
             {
                 asyncResp->res.jsonValue["SerialNumber"] = *serialNumber;
+            }
+            else
+            {
+                messages::propertyNotUpdated(asyncResp->res, "SerialNumber");
             }
 
             if (sparePartNumber != nullptr && !sparePartNumber->empty())
@@ -554,7 +655,7 @@ inline void addPCIeDeviceCommonProperties(
     asyncResp->res.addHeader(
         boost::beast::http::field::link,
         "</redfish/v1/JsonSchemas/PCIeDevice/PCIeDevice.json>; rel=describedby");
-    asyncResp->res.jsonValue["@odata.type"] = "#PCIeDevice.v1_9_0.PCIeDevice";
+    asyncResp->res.jsonValue["@odata.type"] = "#PCIeDevice.v1_19_0.PCIeDevice";
     asyncResp->res.jsonValue["@odata.id"] =
         boost::urls::format("/redfish/v1/Systems/{}/PCIeDevices/{}",
                             BMCWEB_REDFISH_SYSTEM_URI_NAME, pcieDeviceId);
@@ -570,12 +671,14 @@ inline void afterGetValidPcieDevicePath(
     const std::string& service)
 {
     addPCIeDeviceCommonProperties(asyncResp, pcieDeviceId);
-    getPCIeDeviceAsset(asyncResp, pcieDevicePath, service);
+    asset_utils::getAssetInfo(asyncResp, service, pcieDevicePath,
+                              ""_json_pointer, true);
     getPCIeDeviceState(asyncResp, pcieDevicePath, service);
     getPCIeDeviceHealth(asyncResp, pcieDevicePath, service);
     getPCIeDeviceProperties(
         asyncResp, pcieDevicePath, service,
         std::bind_front(addPCIeDeviceProperties, asyncResp, pcieDeviceId));
+    linkAssociatedProcessor(asyncResp, pcieDevicePath);
     getPCIeDeviceSlotPath(
         pcieDevicePath, asyncResp,
         std::bind_front(afterGetPCIeDeviceSlotPath, asyncResp));
@@ -604,9 +707,93 @@ inline void handlePCIeDeviceGet(
         return;
     }
 
+    // AMD HPAR (2x1P): scope the lookup to the resolved host.
+    uint8_t hostNumber = 0;
+    if (!redfish::amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
+    {
+        return;
+    }
+
     getValidPCIeDevicePath(
         pcieDeviceId, asyncResp,
-        std::bind_front(afterGetValidPcieDevicePath, asyncResp, pcieDeviceId));
+        std::bind_front(afterGetValidPcieDevicePath, asyncResp, pcieDeviceId),
+        redfish::amd_hpar::hostInventoryRoot(hostNumber));
+}
+
+/**
+ * @brief PCIeDevicePost will be used by BIOS to Post Pcie data to BMC
+ *
+ **/
+inline void handlePCIeDevicePost(
+    App& app, const crow::Request& req,
+
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName, const std::string& pcieDeviceId)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
+    {
+        // Option currently returns no systems.  TBD
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+
+    nlohmann::json pciePostJsonObject =
+        nlohmann::json::parse(req.body(), nullptr, false);
+    InnerMap pcieDataMap;
+    for (auto& [key, value] : pciePostJsonObject.items())
+    {
+        if (value.is_number_integer())
+        {
+            pcieDataMap[toUpperCase(key)] = value.get<int64_t>();
+        }
+        else if (value.is_string())
+        {
+            pcieDataMap[toUpperCase(key)] = value.get<std::string>();
+        }
+        else
+        {
+            // Handle other types as needed
+            BMCWEB_LOG_ERROR("Not a valid input");
+            asyncResp->res.jsonValue["Status"] = "Error";
+            asyncResp->res.jsonValue["message"] = "Not valid input";
+            return;
+        }
+    }
+
+    OuterMap pcieMap;
+    pcieMap[pcieDeviceId] = pcieDataMap;
+
+    // AMD HPAR (2x1P): BIOS-only write; route by source vNIC (explicit
+    // ?HostNumber override allowed), host0 for 1P/2P (unchanged).
+    uint8_t hostNumber = redfish::amd_hpar::hostNumberFromReq(req);
+    std::string pcieSvc = redfish::amd_hpar::pcieDataService(hostNumber);
+    std::string pcieObj = redfish::amd_hpar::pcieDataObject(hostNumber);
+
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code ec) {
+            if (ec)
+            {
+                BMCWEB_LOG_DEBUG("SetPcieData - D-Bus responses error: {}", ec);
+                messages::internalError(asyncResp->res);
+                return;
+            }
+            messages::success(asyncResp->res);
+        },
+        pcieSvc, pcieObj,
+        "xyz.openbmc_project.PCIe.PcieData", "SetPcieData", pcieMap);
+
+    asyncResp->res.jsonValue["Status"] = "OK";
 }
 
 inline void requestRoutesSystemPCIeDevice(App& app)
@@ -615,6 +802,11 @@ inline void requestRoutesSystemPCIeDevice(App& app)
         .privileges(redfish::privileges::getPCIeDevice)
         .methods(boost::beast::http::verb::get)(
             std::bind_front(handlePCIeDeviceGet, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/PCIeDevices/<str>/")
+        .privileges(redfish::privileges::postPCIeDevice)
+        .methods(boost::beast::http::verb::post)(
+            std::bind_front(handlePCIeDevicePost, std::ref(app)));
 }
 
 inline void addPCIeFunctionList(
@@ -652,7 +844,7 @@ inline void addPCIeFunctionList(
             std::to_string(functionNum));
         pcieFunctionList.emplace_back(std::move(pcieFunction));
     }
-    res.jsonValue["PCIeFunctions@odata.count"] = pcieFunctionList.size();
+    res.jsonValue["Members@odata.count"] = pcieFunctionList.size();
 }
 
 inline void handlePCIeFunctionCollectionGet(
@@ -669,6 +861,13 @@ inline void handlePCIeFunctionCollectionGet(
         // Option currently returns no systems.  TBD
         messages::resourceNotFound(asyncResp->res, "ComputerSystem",
                                    systemName);
+        return;
+    }
+
+    // AMD HPAR (2x1P): scope the lookup to the resolved host.
+    uint8_t hostNumber = 0;
+    if (!redfish::amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
+    {
         return;
     }
 
@@ -694,7 +893,8 @@ inline void handlePCIeFunctionCollectionGet(
                     addPCIeFunctionList(asyncResp->res, pcieDeviceId,
                                         pcieDevProperties);
                 });
-        });
+        },
+        redfish::amd_hpar::hostInventoryRoot(hostNumber));
 }
 
 inline void requestRoutesSystemPCIeFunctionCollection(App& app)
@@ -821,6 +1021,13 @@ inline void handlePCIeFunctionGet(
         return;
     }
 
+    // AMD HPAR (2x1P): scope the lookup to the resolved host.
+    uint8_t hostNumber = 0;
+    if (!redfish::amd_hpar::resolveReadHost(req, asyncResp, hostNumber))
+    {
+        return;
+    }
+
     getValidPCIeDevicePath(
         pcieDeviceId, asyncResp,
         [asyncResp, pcieDeviceId, pcieFunctionId](
@@ -834,7 +1041,8 @@ inline void handlePCIeFunctionGet(
                     addPCIeFunctionProperties(asyncResp->res, pcieFunctionId,
                                               pcieDevProperties);
                 });
-        });
+        },
+        redfish::amd_hpar::hostInventoryRoot(hostNumber));
 }
 
 inline void requestRoutesSystemPCIeFunction(App& app)

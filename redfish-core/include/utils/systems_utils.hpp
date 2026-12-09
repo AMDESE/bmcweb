@@ -7,6 +7,8 @@
 #include "async_resp.hpp"
 #include "dbus_utility.hpp"
 #include "error_messages.hpp"
+#include "http_request.hpp"
+#include "http_utility.hpp"
 #include "human_sort.hpp"
 #include "logging.hpp"
 
@@ -18,12 +20,16 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace redfish
+{
+
+namespace systems_utils
 {
 
 inline void handleSystemCollectionMembers(
@@ -57,6 +63,9 @@ inline void handleSystemCollectionMembers(
         system["@odata.id"] = boost::urls::format(
             "/redfish/v1/Systems/{}", BMCWEB_REDFISH_SYSTEM_URI_NAME);
         membersArray.emplace_back(std::move(system));
+        membersArray.emplace_back(nlohmann::json::object_t{
+            {"@odata.id", "/redfish/v1/Systems/Device"}});
+        asyncResp->res.jsonValue["Members@odata.count"] = membersArray.size();
 
         if constexpr (BMCWEB_HYPERVISOR_COMPUTER_SYSTEM)
         {
@@ -74,7 +83,7 @@ inline void handleSystemCollectionMembers(
     std::vector<std::string> pathNames;
     for (const auto& object : objects)
     {
-        sdbusplus::message::object_path path(object);
+        sdbusplus::object_path path(object);
         std::string leaf = path.filename();
         if (leaf.empty())
         {
@@ -145,7 +154,7 @@ inline void afterGetComputerSystemSubTreePaths(
     const boost::system::error_code& ec,
     const dbus::utility::MapperGetSubTreePathsResponse& objects)
 {
-    sdbusplus::message::object_path systemPath;
+    sdbusplus::object_path systemPath;
     if (ec)
     {
         if (ec.value() == boost::system::errc::io_error)
@@ -162,7 +171,7 @@ inline void afterGetComputerSystemSubTreePaths(
     }
 
     const auto& found = std::ranges::find_if(
-        objects, [systemName](const sdbusplus::message::object_path& path) {
+        objects, [systemName](const sdbusplus::object_path& path) {
             return path.filename() == systemName;
         });
 
@@ -192,9 +201,22 @@ inline void afterGetComputerSystemSubTreePaths(
  */
 inline void getComputerSystemIndex(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
-    const std::string& systemName,
+    const std::string& systemName, const crow::Request& req,
+    const std::optional<uint8_t>& bodyHostNumber,
     std::function<void(const uint64_t computerSystemIndex)>&& callback)
 {
+    // AMD 2x1P keeps a single Systems/system URI and selects the host with
+    // ?HostNumber= (or Reset JSON HostNumber). Community multi-computer-system
+    // looks up HostIndex from inventory instead.
+    const uint8_t hostNumber =
+        bodyHostNumber.value_or(http_helpers::getHostNumberFromUrl(req));
+    if (hostNumber > 2)
+    {
+        messages::actionParameterNotSupported(
+            asyncResp->res, std::to_string(hostNumber), "HostNumber");
+        return;
+    }
+
     if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
     {
         constexpr std::array<std::string_view, 1> interfaces{
@@ -206,17 +228,16 @@ inline void getComputerSystemIndex(
     }
     else
     {
-        // on single-host, fallback to index 0
         BMCWEB_LOG_DEBUG(
-            "Single-host detected, fallback to computerSystemIndex 0");
-        callback(0);
+            "Using computerSystemIndex {} from HostNumber", hostNumber);
+        callback(hostNumber);
     }
 }
 
-inline sdbusplus::message::object_path getHostStateObjectPath(
+inline sdbusplus::object_path getHostStateObjectPath(
     const uint64_t computerSystemIndex)
 {
-    const sdbusplus::message::object_path hostStatePath(
+    const sdbusplus::object_path hostStatePath(
         "/xyz/openbmc_project/state/host" +
         std::to_string(computerSystemIndex));
 
@@ -225,19 +246,16 @@ inline sdbusplus::message::object_path getHostStateObjectPath(
 
 inline std::string getHostStateServiceName(const uint64_t computerSystemIndex)
 {
-    std::string hostStateService = "xyz.openbmc_project.State.Host";
-    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
-    {
-        hostStateService += std::to_string(computerSystemIndex);
-    }
-
-    return hostStateService;
+    // AMD SP7 Host@%i BusName is xyz.openbmc_project.State.Host%i, including
+    // host0 -> Host0. integ ComputerSystem.Reset always appends the index.
+    return "xyz.openbmc_project.State.Host" +
+           std::to_string(computerSystemIndex);
 }
 
-inline sdbusplus::message::object_path getChassisStateObjectPath(
+inline sdbusplus::object_path getChassisStateObjectPath(
     const uint64_t computerSystemIndex)
 {
-    const sdbusplus::message::object_path chassisStatePath(
+    const sdbusplus::object_path chassisStatePath(
         "/xyz/openbmc_project/state/chassis" +
         std::to_string(computerSystemIndex));
 
@@ -247,17 +265,11 @@ inline sdbusplus::message::object_path getChassisStateObjectPath(
 inline std::string getChassisStateServiceName(
     const uint64_t computerSystemIndex)
 {
-    std::string chassisStateService = "xyz.openbmc_project.State.Chassis";
-    if constexpr (BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
-    {
-        chassisStateService += std::to_string(computerSystemIndex);
-    }
-
-    return chassisStateService;
+    // AMD SP7 Chassis@%i BusName is xyz.openbmc_project.State.Chassis%i,
+    // including chassis0 -> Chassis0. ForceOff uses this name.
+    return "xyz.openbmc_project.State.Chassis" +
+           std::to_string(computerSystemIndex);
 }
-
-namespace systems_utils
-{
 
 inline void afterGetValidSystemsPath(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
@@ -281,7 +293,7 @@ inline void afterGetValidSystemsPath(
 
     for (const std::string& system : systemsPaths)
     {
-        sdbusplus::message::object_path path(system);
+        sdbusplus::object_path path(system);
         if (path.filename() == systemId)
         {
             callback(path);
@@ -312,8 +324,6 @@ inline void getValidSystemsPath(
         });
 }
 
-} // namespace systems_utils
-
 /**
  * @brief Match computerSystemIndex with index contained by an object path
  *        i.e 1 in /xyz/openbmc/project/control/host1/policy/TPMEnable
@@ -338,7 +348,7 @@ inline bool indexMatchingSubTreeMapObjectPath(
     for (const auto& obj : subtree)
     {
         std::string tmp = host;
-        const sdbusplus::message::object_path path{obj.first};
+        const sdbusplus::object_path path{obj.first};
         const std::string serv = obj.second.begin()->first;
 
         if (path.str.empty() || obj.second.size() != 1)
@@ -366,4 +376,5 @@ inline bool indexMatchingSubTreeMapObjectPath(
 
     return false;
 }
+} // namespace systems_utils
 } // namespace redfish

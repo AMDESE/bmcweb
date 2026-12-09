@@ -15,6 +15,13 @@ enum class CoolantType{
     Dielectric,
 };
 
+enum class CoolingLoopType{
+    Invalid,
+    FWS,
+    TCS,
+    RowTCS,
+};
+
 NLOHMANN_JSON_SERIALIZE_ENUM(CoolantType, {
     {CoolantType::Invalid, "Invalid"},
     {CoolantType::Water, "Water"},
@@ -23,5 +30,12 @@ NLOHMANN_JSON_SERIALIZE_ENUM(CoolantType, {
     {CoolantType::Dielectric, "Dielectric"},
 });
 
-}
+NLOHMANN_JSON_SERIALIZE_ENUM(CoolingLoopType, {
+    {CoolingLoopType::Invalid, "Invalid"},
+    {CoolingLoopType::FWS, "FWS"},
+    {CoolingLoopType::TCS, "TCS"},
+    {CoolingLoopType::RowTCS, "RowTCS"},
+});
+
 // clang-format on
+} // namespace cooling_loop

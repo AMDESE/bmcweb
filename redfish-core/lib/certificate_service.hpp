@@ -273,7 +273,7 @@ inline void getCertificateList(
             links = nlohmann::json::array();
             for (const auto& certPath : certPaths)
             {
-                sdbusplus::message::object_path objPath(certPath);
+                sdbusplus::object_path objPath(certPath);
                 std::string certId = objPath.filename();
                 if (certId.empty())
                 {
@@ -418,8 +418,7 @@ inline void getCertificateProperties(
 
 inline void deleteCertificate(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
-    const std::string& service,
-    const sdbusplus::message::object_path& objectPath)
+    const std::string& service, const sdbusplus::object_path& objectPath)
 {
     dbus::utility::async_method_call(
         asyncResp,
@@ -570,15 +569,14 @@ inline void handleReplaceCertificateAction(
     }
 
     std::string id;
-    sdbusplus::message::object_path objectPath;
+    sdbusplus::object_path objectPath;
     std::string name;
     std::string service;
     if (crow::utility::readUrlSegments(*parsedUrl, "redfish", "v1", "Managers",
                                        "bmc", "NetworkProtocol", "HTTPS",
                                        "Certificates", std::ref(id)))
     {
-        objectPath = sdbusplus::message::object_path(certs::httpsObjectPath) /
-                     id;
+        objectPath = sdbusplus::object_path(certs::httpsObjectPath) / id;
         name = "HTTPS certificate";
         service = certs::httpsServiceName;
     }
@@ -586,8 +584,7 @@ inline void handleReplaceCertificateAction(
                                             "AccountService", "LDAP",
                                             "Certificates", std::ref(id)))
     {
-        objectPath = sdbusplus::message::object_path(certs::ldapObjectPath) /
-                     id;
+        objectPath = sdbusplus::object_path(certs::ldapObjectPath) / id;
         name = "LDAP certificate";
         service = certs::ldapServiceName;
     }
@@ -595,8 +592,7 @@ inline void handleReplaceCertificateAction(
                                             "Managers", "bmc", "Truststore",
                                             "Certificates", std::ref(id)))
     {
-        objectPath =
-            sdbusplus::message::object_path(certs::authorityObjectPath) / id;
+        objectPath = sdbusplus::object_path(certs::authorityObjectPath) / id;
         name = "TrustStore certificate";
         service = certs::authorityServiceName;
     }
@@ -879,16 +875,9 @@ inline void handleGenerateCSRAction(
         *crow::connections::systemBus, match,
         [asyncResp, service, objectPath, certURI](sdbusplus::message_t& m) {
             timeout.cancel();
-            if (m.is_method_error())
-            {
-                BMCWEB_LOG_ERROR("Dbus method error!!!");
-                messages::internalError(asyncResp->res);
-                return;
-            }
-
             dbus::utility::DBusInterfacesMap interfacesProperties;
 
-            sdbusplus::message::object_path csrObjectPath;
+            sdbusplus::object_path csrObjectPath;
             m.read(csrObjectPath, interfacesProperties);
             BMCWEB_LOG_DEBUG("CSR object added{}", csrObjectPath.str);
             for (const auto& interface : interfacesProperties)
@@ -1011,16 +1000,16 @@ inline void handleHTTPSCertificateCollectionPost(
 
     dbus::utility::async_method_call(
         asyncResp,
-        [asyncResp, certFile](const boost::system::error_code& ec,
-                              const std::string& objectPath) {
+        [asyncResp, certFile, certHttpBody](const boost::system::error_code& ec,
+                                            const std::string& objectPath) {
             if (ec)
             {
                 BMCWEB_LOG_ERROR("DBUS response error: {}", ec);
-                messages::internalError(asyncResp->res);
+                handleError(ec.message(), "", certHttpBody, asyncResp);
                 return;
             }
 
-            sdbusplus::message::object_path path(objectPath);
+            sdbusplus::object_path path(objectPath);
             std::string certId = path.filename();
             const boost::urls::url certURL = boost::urls::format(
                 "/redfish/v1/Managers/{}/NetworkProtocol/HTTPS/Certificates/{}",
@@ -1056,7 +1045,7 @@ inline void handleHTTPSCertificateGet(
         "/redfish/v1/Managers/{}/NetworkProtocol/HTTPS/Certificates/{}",
         BMCWEB_REDFISH_MANAGER_URI_NAME, certId);
     std::string objPath =
-        sdbusplus::message::object_path(certs::httpsObjectPath) / certId;
+        sdbusplus::object_path(certs::httpsObjectPath) / certId;
     getCertificateProperties(asyncResp, objPath, certs::httpsServiceName,
                              certId, certURL, "HTTPS Certificate");
 }
@@ -1127,16 +1116,16 @@ inline void handleLDAPCertificateCollectionPost(
 
     dbus::utility::async_method_call(
         asyncResp,
-        [asyncResp, certFile](const boost::system::error_code& ec,
-                              const std::string& objectPath) {
+        [asyncResp, certFile, certHttpBody](const boost::system::error_code& ec,
+                                            const std::string& objectPath) {
             if (ec)
             {
                 BMCWEB_LOG_ERROR("DBUS response error: {}", ec);
-                messages::internalError(asyncResp->res);
+                handleError(ec.message(), "", certHttpBody, asyncResp);
                 return;
             }
 
-            sdbusplus::message::object_path path(objectPath);
+            sdbusplus::object_path path(objectPath);
             std::string certId = path.filename();
             const boost::urls::url certURL = boost::urls::format(
                 "/redfish/v1/AccountService/LDAP/Certificates/{}", certId);
@@ -1162,8 +1151,7 @@ inline void handleLDAPCertificateGet(
     BMCWEB_LOG_DEBUG("LDAP Certificate ID={}", id);
     const boost::urls::url certURL = boost::urls::format(
         "/redfish/v1/AccountService/LDAP/Certificates/{}", id);
-    std::string objPath =
-        sdbusplus::message::object_path(certs::ldapObjectPath) / id;
+    std::string objPath = sdbusplus::object_path(certs::ldapObjectPath) / id;
     getCertificateProperties(asyncResp, objPath, certs::ldapServiceName, id,
                              certURL, "LDAP Certificate");
 }
@@ -1178,8 +1166,7 @@ inline void handleLDAPCertificateDelete(
     }
 
     BMCWEB_LOG_DEBUG("Delete LDAP Certificate ID={}", id);
-    std::string objPath =
-        sdbusplus::message::object_path(certs::ldapObjectPath) / id;
+    std::string objPath = sdbusplus::object_path(certs::ldapObjectPath) / id;
 
     deleteCertificate(asyncResp, certs::ldapServiceName, objPath);
 }
@@ -1224,7 +1211,7 @@ inline void handleTrustStoreCertificateCollectionGet(
     }
 
     asyncResp->res.jsonValue["@odata.id"] =
-        boost::urls::format("/redfish/v1/Managers/{}/Truststore/Certificates/",
+        boost::urls::format("/redfish/v1/Managers/{}/Truststore/Certificates",
                             BMCWEB_REDFISH_MANAGER_URI_NAME);
     asyncResp->res.jsonValue["@odata.type"] =
         "#CertificateCollection.CertificateCollection";
@@ -1266,16 +1253,16 @@ inline void handleTrustStoreCertificateCollectionPost(
         std::make_shared<CertificateFile>(certHttpBody);
     dbus::utility::async_method_call(
         asyncResp,
-        [asyncResp, certFile](const boost::system::error_code& ec,
-                              const std::string& objectPath) {
+        [asyncResp, certFile, certHttpBody](const boost::system::error_code& ec,
+                                            const std::string& objectPath) {
             if (ec)
             {
                 BMCWEB_LOG_ERROR("DBUS response error: {}", ec);
-                messages::internalError(asyncResp->res);
+                handleError(ec.message(), "", certHttpBody, asyncResp);
                 return;
             }
 
-            sdbusplus::message::object_path path(objectPath);
+            sdbusplus::object_path path(objectPath);
             std::string certId = path.filename();
             const boost::urls::url certURL = boost::urls::format(
                 "/redfish/v1/Managers/{}/Truststore/Certificates/{}",
@@ -1311,7 +1298,7 @@ inline void handleTrustStoreCertificateGet(
         "/redfish/v1/Managers/{}/Truststore/Certificates/{}",
         BMCWEB_REDFISH_MANAGER_URI_NAME, certId);
     std::string objPath =
-        sdbusplus::message::object_path(certs::authorityObjectPath) / certId;
+        sdbusplus::object_path(certs::authorityObjectPath) / certId;
     getCertificateProperties(asyncResp, objPath, certs::authorityServiceName,
                              certId, certURL, "TrustStore Certificate");
 }
@@ -1334,7 +1321,7 @@ inline void handleTrustStoreCertificateDelete(
 
     BMCWEB_LOG_DEBUG("Delete TrustStore Certificate ID={}", certId);
     std::string objPath =
-        sdbusplus::message::object_path(certs::authorityObjectPath) / certId;
+        sdbusplus::object_path(certs::authorityObjectPath) / certId;
 
     deleteCertificate(asyncResp, certs::authorityServiceName, objPath);
 }

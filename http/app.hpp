@@ -7,6 +7,7 @@
 #include "http_request.hpp"
 #include "http_server.hpp"
 #include "io_context_singleton.hpp"
+#include "local_socket_server.hpp"
 #include "logging.hpp"
 #include "routing.hpp"
 #include "routing/dynamicrule.hpp"
@@ -16,6 +17,7 @@
 #include <systemd/sd-daemon.h>
 
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/local/stream_protocol.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +40,9 @@ class App
   public:
     using raw_socket_t = boost::asio::ip::tcp::socket;
     using server_type = Server<App, raw_socket_t>;
+
+    using local_socket_t = boost::asio::local::stream_protocol::socket;
+    using local_server_type = LocalSocketServer<App, local_socket_t>;
 
     template <typename Adaptor>
     void handleUpgrade(const std::shared_ptr<Request>& req,
@@ -97,6 +102,14 @@ class App
             return HttpType::BOTH;
         }
 
+        if (BMCWEB_INSECURE_DISABLE_SSL)
+        {
+            BMCWEB_LOG_ERROR(
+                "Unknown http type={} and TLS is disabled, assuming HTTP",
+                socketTypeString);
+            return HttpType::HTTP;
+        }
+
         // all other types https
         BMCWEB_LOG_ERROR("Unknown http type={} assuming HTTPS only",
                          socketTypeString);
@@ -129,13 +142,31 @@ class App
 
             std::vector<std::string> socknameComponents;
             bmcweb::split(socknameComponents, socketName, '_');
-            HttpType httpType = getHttpType(socknameComponents[2]);
+            HttpType httpType = HttpType::HTTPS;
+            if (socknameComponents.size() >= 3)
+            {
+                httpType = getHttpType(socknameComponents[2]);
+            }
+            else
+            {
+                BMCWEB_LOG_ERROR("Invalid socket name={}, assuming HTTPS only",
+                                 socketName);
+                if (BMCWEB_INSECURE_DISABLE_SSL)
+                {
+                    httpType = HttpType::HTTP;
+                }
+                else
+                {
+                    httpType = HttpType::HTTPS;
+                }
+            }
 
             int listenFd = socketIndex + SD_LISTEN_FDS_START;
             if (sd_is_socket_inet(listenFd, AF_UNSPEC, SOCK_STREAM, 1, 0) > 0)
             {
-                BMCWEB_LOG_INFO("Starting webserver on socket handle {}",
-                                listenFd);
+                BMCWEB_LOG_INFO(
+                    "Starting webserver on socket handle {} with type {}",
+                    listenFd, static_cast<int>(httpType));
                 acceptors.emplace_back(Acceptor{
                     boost::asio::ip::tcp::acceptor(
                         getIoContext(), boost::asio::ip::tcp::v6(), listenFd),
@@ -165,6 +196,20 @@ class App
 
         server.emplace(this, std::move(acceptors));
         server->run();
+        if constexpr (BMCWEB_LOCAL_SOCKET)
+        {
+            auto localAcceptor =
+                local_server_type::setupLocalSocket(getIoContext());
+            if (!localAcceptor)
+            {
+                BMCWEB_LOG_ERROR("Couldn't start local socket server");
+                return;
+            }
+
+            localServer.emplace(this, std::move(*localAcceptor),
+                                getIoContext());
+            localServer->run();
+        }
     }
 
     void debugPrint()
@@ -184,6 +229,7 @@ class App
     }
 
     std::optional<server_type> server;
+    std::optional<local_server_type> localServer;
 
     Router router;
 };

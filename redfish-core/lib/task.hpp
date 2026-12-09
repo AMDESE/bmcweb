@@ -17,6 +17,7 @@
 #include "query.hpp"
 #include "registries/privilege_registry.hpp"
 #include "task_messages.hpp"
+#include "utils/etag_utils.hpp"
 #include "utils/time_utils.hpp"
 
 #include <boost/asio/error.hpp>
@@ -36,7 +37,6 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
-#include <ctime>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -109,9 +109,8 @@ struct TaskData : std::enable_shared_from_this<TaskData>
                            const std::shared_ptr<TaskData>&)>&& handler,
         const std::string& matchIn, size_t idx) :
         callback(std::move(handler)), matchStr(matchIn), index(idx),
-        startTime(std::chrono::system_clock::to_time_t(
-            std::chrono::system_clock::now())),
-        status("OK"), state("Running"), messages(nlohmann::json::array()),
+        startTime(std::chrono::system_clock::now()), status("OK"),
+        state("Running"), messages(nlohmann::json::array()),
         timer(crow::connections::systemBus->get_io_context())
 
     {}
@@ -159,11 +158,10 @@ struct TaskData : std::enable_shared_from_this<TaskData>
         static constexpr std::array<std::string_view, 5> activeStates = {
             "Running", "Pending", "Starting", "Suspended", "Interrupted"};
 
-        auto it =
-            std::find_if(tasks.begin(), tasks.end(), [](const auto& task) {
-                return std::ranges::find(activeStates, task->state) ==
-                       activeStates.end();
-            });
+        auto it = std::ranges::find_if(tasks, [](const auto& task) {
+            return std::ranges::find(activeStates, task->state) ==
+                   activeStates.end();
+        });
 
         return (it != tasks.end()) ? it : tasks.begin();
     }
@@ -221,8 +219,7 @@ struct TaskData : std::enable_shared_from_this<TaskData>
 
     void finishTask()
     {
-        endTime = std::chrono::system_clock::to_time_t(
-            std::chrono::system_clock::now());
+        endTime = std::chrono::system_clock::now();
     }
 
     void extendTimer(const std::chrono::seconds& timeout)
@@ -352,13 +349,13 @@ struct TaskData : std::enable_shared_from_this<TaskData>
         callback;
     std::string matchStr;
     size_t index;
-    time_t startTime;
+    std::chrono::system_clock::time_point startTime;
     std::string status;
     std::string state;
     nlohmann::json messages;
     boost::asio::steady_timer timer;
     std::unique_ptr<sdbusplus::bus::match_t> match;
-    std::optional<time_t> endTime;
+    std::optional<std::chrono::system_clock::time_point> endTime;
     std::optional<Payload> payload;
     bool gave204 = false;
     int percentComplete = 0;
@@ -554,6 +551,8 @@ inline void requestRoutesTaskService(App& app)
                 asyncResp->res.jsonValue["ServiceEnabled"] = true;
                 asyncResp->res.jsonValue["Tasks"]["@odata.id"] =
                     "/redfish/v1/TaskService/Tasks";
+
+                etag_utils::setEtagOmitDateTimeHandler(asyncResp);
             });
 }
 

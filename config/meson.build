@@ -5,6 +5,7 @@ conf_data = configuration_data()
 feature_options = [
     'basic-auth',
     'cookie-auth',
+    'experimental-bmcweb-user',
     'experimental-redfish-dbus-log-subscription',
     'experimental-redfish-multi-computer-system',
     'google-api',
@@ -20,11 +21,13 @@ feature_options = [
     'insecure-ignore-content-type',
     'insecure-push-style-notification',
     'kvm',
+    'local-socket',
     'mutual-tls-auth',
     'redfish',
     'redfish-aggregation',
     'redfish-allow-deprecated-indicatorled',
     'redfish-allow-deprecated-power-thermal',
+    'redfish-allow-rotational-fans',
     'redfish-allow-simple-update',
     'redfish-bmc-journal',
     'redfish-cpu-log',
@@ -34,8 +37,9 @@ feature_options = [
     'redfish-new-powersubsystem-thermalsubsystem',
     'redfish-oem-manager-fan-data',
     'redfish-provisioning-feature',
+    'redfish-rde',
     'redfish-updateservice-use-dbus',
-    'redfish-use-3-digit-messageid',
+    'redfish-use-hardcoded-system-location-indicator',
     'rest',
     'session-auth',
     'static-hosting',
@@ -46,9 +50,12 @@ feature_options = [
 
 string_options = [
     'dns-resolver',
+    'local_socket_path',
     'mutual-tls-common-name-parsing-default',
     'redfish-manager-uri-name',
     'redfish-system-uri-name',
+    'redfish-fabric-uri-name',
+    'redfish-eventlog-location',
 ]
 
 int_options = ['http-body-limit', 'watchdog-timeout-seconds']
@@ -122,6 +129,13 @@ conf_h_dep = declare_dependency(
 # Configure and install systemd unit files
 https_port = get_option('https_port')
 if https_port > 0
+    http_level_allowed = 'https'
+    if get_option('insecure-disable-ssl').allowed()
+        http_level_allowed = 'http'
+        if https_port == 443
+            https_port = 80
+        endif
+    endif
     configure_file(
         input: 'bmcweb.socket.in',
         output: 'bmcweb.socket',
@@ -130,8 +144,28 @@ if https_port > 0
         configuration: configuration_data(
             {
                 'BMCWEB_PORT': https_port,
-                'HTTP_LEVEL_ALLOWED': 'https',
+                'HTTP_LEVEL_ALLOWED': http_level_allowed,
                 'HTTP_AUTH_LEVEL': 'auth',
+                'HTTP_BIND': '',
+            },
+        ),
+    )
+endif
+
+local_socket_enabled = get_option('local-socket')
+local_socket_path = get_option('local_socket_path')
+
+if local_socket_enabled.allowed()
+    configure_file(
+        input: 'bmcweb.socket.in',
+        output: 'bmcweb.local.socket',
+        install_dir: systemd_system_unit_dir,
+        install: true,
+        configuration: configuration_data(
+            {
+                'BMCWEB_PORT': local_socket_path,
+                'HTTP_LEVEL_ALLOWED': 'http',
+                'HTTP_AUTH_LEVEL': 'noauth',
                 'HTTP_BIND': '',
             },
         ),
@@ -170,6 +204,20 @@ foreach index : range(ports.length())
     )
 endforeach
 
+if get_option('experimental-bmcweb-user').allowed()
+    user = 'bmcweb'
+    group = 'bmcweb'
+    dynamic_user = 'yes'
+    state_directory = 'bmcweb'
+    work_dir = '-~'
+else
+    user = 'root'
+    group = 'root'
+    dynamic_user = 'no'
+    state_directory = '/home/root'
+    work_dir = '/home/root'
+endif
+
 configure_file(
     input: 'bmcweb.service.in',
     output: 'bmcweb.service',
@@ -178,6 +226,11 @@ configure_file(
     configuration: configuration_data(
         {
             'MESON_INSTALL_PREFIX': get_option('prefix'),
+            'BMCWEB_USER': user,
+            'BMCWEB_GROUP': group,
+            'BMCWEB_STATE_DIRECTORY': state_directory,
+            'BMCWEB_DYNAMICUSER': dynamic_user,
+            'BMCWEB_WORKING_DIRECTORY': work_dir,
             'BMCWEB_WATCHDOG_TIMEOUT_SECONDS': get_option(
                 'watchdog-timeout-seconds',
             ),

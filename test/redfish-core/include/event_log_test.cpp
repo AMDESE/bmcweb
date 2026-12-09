@@ -5,12 +5,10 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 namespace redfish::event_log
@@ -23,7 +21,8 @@ TEST(RedfishEventLog, GetUniqueEntryIDSuccess)
     bool success = false;
     std::string entryID;
     std::string example = "2000-01-02T03:04:05";
-    success = getUniqueEntryID(example, entryID);
+    UniqueEntryIDState state;
+    success = getUniqueEntryID(state, example, entryID);
 
     ASSERT_EQ(success, true);
 
@@ -33,22 +32,16 @@ TEST(RedfishEventLog, GetUniqueEntryIDSuccess)
 
 TEST(RedfishEventLog, GetUniqueEntryIDUnique)
 {
-    bool success = false;
     std::string entryID1;
-    std::string entryID2;
     std::string example = "2000-08-02T03:04:05";
 
-    success = getUniqueEntryID(example, entryID1);
-    ASSERT_EQ(success, true);
-    success = getUniqueEntryID(example, entryID2);
-    ASSERT_EQ(success, true);
+    UniqueEntryIDState state;
+    ASSERT_TRUE(getUniqueEntryID(state, example, entryID1));
+    ASSERT_EQ(entryID1, "965185445");
 
-    // when calling a second time with the same argument
-    // there should be an underscore
-    ASSERT_TRUE(entryID2.contains("_"));
-
-    // only one '_' allowed
-    ASSERT_THAT(entryID2, testing::MatchesRegex("^[0-9]+_[0-9]+$"));
+    std::string entryID2;
+    ASSERT_TRUE(getUniqueEntryID(state, example, entryID2));
+    ASSERT_EQ(entryID2, "965185445_1");
 }
 
 TEST(RedfishEventLog, GetUniqueEntryIDIndex)
@@ -58,19 +51,22 @@ TEST(RedfishEventLog, GetUniqueEntryIDIndex)
     std::string entryID3;
     std::string example = "2000-08-02T03:04:05";
 
-    getUniqueEntryID(example, entryID1);
-    getUniqueEntryID(example, entryID2);
-    getUniqueEntryID(example, entryID3);
+    UniqueEntryIDState state;
+    getUniqueEntryID(state, example, entryID1);
+    getUniqueEntryID(state, example, entryID2);
+    getUniqueEntryID(state, example, entryID3);
 
     const size_t index = entryID2.find('_');
 
     ASSERT_NE(index, std::string::npos);
 
+    // ast-grep-ignore: bmcweb.common-errors.unsafe-int-parse
     const long n1 = std::stol(entryID2.substr(index + 1));
 
     // unique index for repeated timestamp is >= 0
     ASSERT_GE(n1, 0);
 
+    // ast-grep-ignore: bmcweb.common-errors.unsafe-int-parse
     const long n2 = std::stol(entryID3.substr(entryID3.find('_') + 1));
 
     // unique index is monotonic increasing
@@ -147,7 +143,7 @@ TEST(RedfishEventLog, FormatEventLogEntrySuccess)
     ASSERT_EQ(logEntryJson["Message"], "Power supply PSU 1 fan FAN 2 failed.");
 
     ASSERT_TRUE(logEntryJson.contains("MessageId"));
-    ASSERT_EQ(logEntryJson["MessageId"], "OpenBMC.0.1.PowerSupplyFanFailed");
+    ASSERT_EQ(logEntryJson["MessageId"], "OpenBMC.0.5.PowerSupplyFanFailed");
 
     ASSERT_TRUE(logEntryJson.contains("MessageArgs"));
     ASSERT_EQ(logEntryJson["MessageArgs"].size(), 2);
