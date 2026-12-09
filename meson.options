@@ -225,6 +225,24 @@ option(
                     /redfish/v1/Fabrics/fabric''',
 )
 
+# BMCWEB_REDFISH_SERVICE_ROOT_VENDOR
+option(
+    'redfish-service-root-vendor',
+    type: 'string',
+    value: '',
+    description: '''The Vendor property of the Redfish service root
+                    (/redfish/v1). Defaults to empty, which omits it.''',
+)
+
+# BMCWEB_REDFISH_SERVICE_ROOT_PRODUCT
+option(
+    'redfish-service-root-product',
+    type: 'string',
+    value: '',
+    description: '''The Product property of the Redfish service root
+                    (/redfish/v1). Defaults to empty, which omits it.''',
+)
+
 # BMCWEB_LOGGING_LEVEL
 option(
     'bmcweb-logging',
