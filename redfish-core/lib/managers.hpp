@@ -825,6 +825,11 @@ inline void handleManagerGet(
         asyncResp->res.jsonValue["GraphicalConsole"]["ConnectTypesSupported"] =
             nlohmann::json::array_t({"KVMIP"});
     }
+    // Fill in SerialConsole info
+    asyncResp->res.jsonValue["SerialConsole"]["ServiceEnabled"] = true;
+    asyncResp->res.jsonValue["SerialConsole"]["MaxConcurrentSessions"] = 15;
+    asyncResp->res.jsonValue["SerialConsole"]["ConnectTypesSupported"] =
+        nlohmann::json::array_t({"SSH", "IPMI"});
     if constexpr (!BMCWEB_EXPERIMENTAL_REDFISH_MULTI_COMPUTER_SYSTEM)
     {
         asyncResp->res.jsonValue["Links"]["ManagerForServers@odata.count"] = 1;
