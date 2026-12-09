@@ -268,7 +268,10 @@ inline void amdLogCrashdumpEntry(
             logEntry["@odata.id"] = boost::urls::format(
                 "/redfish/v1/Systems/{}/LogServices/Crashdump/Entries/{}",
                 BMCWEB_REDFISH_SYSTEM_URI_NAME, logID);
-            logEntry["Name"] = "CPU Crashdump";
+            const bool isPmicCper =
+                filename.find("pmic-") != std::string::npos;
+            logEntry["Name"] =
+                isPmicCper ? "DIMM PMIC Crashdump" : "CPU Crashdump";
             logEntry["Id"] = logID;
             logEntry["EntryType"] = "Oem";
             logEntry["AdditionalDataURI"] = std::move(crashdumpURI);
@@ -277,7 +280,9 @@ inline void amdLogCrashdumpEntry(
 
             std::string DiagnosticDataTypeString;
 
-            if (filename.find("mca-runtime") != std::string::npos)
+            if (isPmicCper)
+                DiagnosticDataTypeString = "Pmic_FatalError_Crashdump";
+            else if (filename.find("mca-runtime") != std::string::npos)
                 DiagnosticDataTypeString = "Mca_RuntimeError_APMLCrashdump";
             else if (filename.find("dram-runtime") != std::string::npos)
                 DiagnosticDataTypeString =
@@ -438,10 +443,11 @@ inline void requestRoutesAmdCrashdumpEntryCollection(App& app)
 
             constexpr std::array<std::string_view, 1> interfaces = {
                 amdCrashdumpInterface};
-            dbus::utility::getSubTreePaths(
+            dbus::utility::getSubTree(
                 "/", 0, interfaces,
-                [asyncResp, hostNumber](const boost::system::error_code& ec,
-                                        const std::vector<std::string>& resp) {
+                [asyncResp, hostNumber](
+                    const boost::system::error_code& ec,
+                    const dbus::utility::MapperGetSubTreeResponse& resp) {
                     if (ec)
                     {
                         if (ec.value() !=
@@ -466,10 +472,23 @@ inline void requestRoutesAmdCrashdumpEntryCollection(App& app)
                         nlohmann::json::array();
                     asyncResp->res.jsonValue["Members@odata.count"] = 0;
 
-                    for (const std::string& path : resp)
+                    const std::string serviceName =
+                        amdCrashdumpObject + std::to_string(hostNumber);
+
+                    for (const auto& [path, serviceMap] : resp)
                     {
 			if (path.find(amdTracelogPath) != std::string::npos)
 				continue;
+
+                        // In HPAR mode each com.amd.RAS<N> instance only owns
+                        // the records of its own socket.
+                        if (std::ranges::none_of(
+                                serviceMap, [&serviceName](const auto& entry) {
+                                    return entry.first == serviceName;
+                                }))
+                        {
+                            continue;
+                        }
 
                         const sdbusplus::message::object_path objPath(path);
                         // Get the log ID
