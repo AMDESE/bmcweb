@@ -849,6 +849,12 @@ inline void handleBiosAttributeRegistryGet(
                 }
             }
 
+            // A stored empty Id must not replace the registry Id
+            if (orderedRes["Id"] == "")
+            {
+                orderedRes["Id"] = "BiosAttributeRegistry";
+            }
+
             nlohmann::json::array_t attributes;
             attributes.reserve(registryTable.size());
             for (const auto& [key, row] : registryTable)
