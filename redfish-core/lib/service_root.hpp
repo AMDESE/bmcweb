@@ -53,6 +53,15 @@ inline void handleServiceRootGetImpl(
     asyncResp->res.jsonValue["Id"] = "RootService";
     asyncResp->res.jsonValue["Name"] = "Root Service";
     asyncResp->res.jsonValue["RedfishVersion"] = "1.17.0";
+    if constexpr (!BMCWEB_REDFISH_SERVICE_ROOT_VENDOR.empty())
+    {
+        asyncResp->res.jsonValue["Vendor"] = BMCWEB_REDFISH_SERVICE_ROOT_VENDOR;
+    }
+    if constexpr (!BMCWEB_REDFISH_SERVICE_ROOT_PRODUCT.empty())
+    {
+        asyncResp->res.jsonValue["Product"] =
+            BMCWEB_REDFISH_SERVICE_ROOT_PRODUCT;
+    }
     asyncResp->res.jsonValue["Links"]["Sessions"]["@odata.id"] =
         "/redfish/v1/SessionService/Sessions";
     asyncResp->res.jsonValue["AccountService"]["@odata.id"] =

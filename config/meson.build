@@ -56,6 +56,8 @@ string_options = [
     'redfish-system-uri-name',
     'redfish-fabric-uri-name',
     'redfish-eventlog-location',
+    'redfish-service-root-vendor',
+    'redfish-service-root-product',
 ]
 
 int_options = ['http-body-limit', 'watchdog-timeout-seconds']
