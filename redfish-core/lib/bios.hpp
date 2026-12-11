@@ -21,6 +21,7 @@
 #include <array>
 #include <cstddef>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -45,6 +46,26 @@ using BiosRegistryAttrMap =
     std::map<std::string, BiosRegistryRow>;
 
 inline constexpr std::string_view biosRegistryMetaInnerKey = "__v";
+
+// The BIOS image ships a registry generated at build time; the BMC installs it
+// here when the BIOS is updated.
+inline constexpr const char* biosRegistryFile =
+    "/var/lib/bios-settings-manager/BiosAttributeRegistry.json";
+
+// Returns a discarded value when the file is missing or is not valid JSON.
+inline nlohmann::json readBiosRegistryFile(const std::string& path)
+{
+    std::ifstream file(path);
+    if (!file.is_open())
+    {
+        return nlohmann::json(nlohmann::json::value_t::discarded);
+    }
+    // bmcweb builds nlohmann::json without stream support (JSON_NO_IO).
+    std::string contents((std::istreambuf_iterator<char>(file)),
+                         std::istreambuf_iterator<char>());
+    return nlohmann::json::parse(contents, nullptr, false);
+}
+
 // Convert json object to key value pair
 inline BiosAttrMap JsonToBiosAttributes(const nlohmann::json& j)
 {
@@ -788,6 +809,16 @@ inline void handleBiosAttributeRegistryGet(
     if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
     {
         messages::resourceNotFound(asyncResp->res, "ComputerSystem", systemName);
+        return;
+    }
+
+    // Prefer the registry shipped with the BIOS image.
+    nlohmann::json shipped = readBiosRegistryFile(biosRegistryFile);
+    if (shipped.is_object())
+    {
+        asyncResp->res.jsonValue = std::move(shipped);
+        asyncResp->res.jsonValue["@odata.id"] = boost::urls::format(
+            "/redfish/v1/Systems/{}/Bios/BiosAttributeRegistry", systemName);
         return;
     }
 
