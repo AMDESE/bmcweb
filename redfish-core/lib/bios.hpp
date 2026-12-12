@@ -20,6 +20,7 @@
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -30,6 +31,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -64,6 +66,18 @@ inline nlohmann::json readBiosRegistryFile(const std::string& path)
     std::string contents((std::istreambuf_iterator<char>(file)),
                          std::istreambuf_iterator<char>());
     return nlohmann::json::parse(contents, nullptr, false);
+}
+
+// The shipped registry can be streamed as is when it is a non-empty regular
+// file (the install step has already verified it).
+inline bool canStreamBiosRegistryFile(const std::string& path)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec)
+    {
+        return false;
+    }
+    return std::filesystem::file_size(path, ec) > 0 && !ec;
 }
 
 // Convert json object to key value pair
@@ -809,6 +823,18 @@ inline void handleBiosAttributeRegistryGet(
     if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
     {
         messages::resourceNotFound(asyncResp->res, "ComputerSystem", systemName);
+        return;
+    }
+
+    // Stream the shipped registry as is (no parsing, hashing or
+    // re-serializing) when the request has no query options. Requests with
+    // options, such as $select, take the path below.
+    if (req.url().params().empty() &&
+        canStreamBiosRegistryFile(biosRegistryFile) &&
+        asyncResp->res.openFile(biosRegistryFile) == crow::OpenCode::Success)
+    {
+        asyncResp->res.addHeader(boost::beast::http::field::content_type,
+                                 "application/json");
         return;
     }
 

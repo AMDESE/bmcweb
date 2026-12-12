@@ -45,5 +45,34 @@ TEST(BiosRegistry, MissingOrInvalidRegistryFileIsNotServed)
     std::filesystem::remove(p);
 }
 
+// The shipped registry is streamed as is when it is a non-empty regular file.
+TEST(BiosRegistry, StreamableRegistryFile)
+{
+    std::filesystem::path p =
+        std::filesystem::temp_directory_path() / "bios_registry_stream.json";
+    {
+        std::ofstream f(p);
+        f << "{}";
+    }
+    EXPECT_TRUE(canStreamBiosRegistryFile(p.string()));
+    std::filesystem::remove(p);
+}
+
+TEST(BiosRegistry, MissingEmptyOrDirectoryIsNotStreamed)
+{
+    EXPECT_FALSE(canStreamBiosRegistryFile("/nonexistent/registry.json"));
+
+    std::filesystem::path empty =
+        std::filesystem::temp_directory_path() / "bios_registry_empty.json";
+    {
+        std::ofstream f(empty);
+    }
+    EXPECT_FALSE(canStreamBiosRegistryFile(empty.string()));
+    std::filesystem::remove(empty);
+
+    EXPECT_FALSE(canStreamBiosRegistryFile(
+        std::filesystem::temp_directory_path().string()));
+}
+
 } // namespace
 } // namespace redfish
