@@ -21,6 +21,7 @@
 #include "query.hpp"
 #include "redfish_util.hpp"
 #include "registries/privilege_registry.hpp"
+#include "boot_options.hpp"
 #include "utils/asset_utils.hpp"
 #include "utils/dbus_utils.hpp"
 #include "utils/json_utils.hpp"
@@ -3172,6 +3173,7 @@ inline void processComputerSystemGet(
     getTrustedModuleRequiredToBoot(asyncResp, computerSystemIndex);
     getPowerMode(asyncResp);
     getIdlePowerSaver(asyncResp);
+    boot_options::addBootOptionsToSystem(asyncResp);
 }
 
 inline void handleComputerSystemGet(
@@ -3219,6 +3221,9 @@ struct PatchParams
     std::optional<bool> wdtEnable;
     std::optional<std::string> wdtTimeOutAction;
     std::optional<std::string> bootSource;
+    std::optional<std::vector<std::string>> bootOrder;
+    std::optional<std::string> bootNext;
+    std::optional<std::string> uefiTarget;
     std::optional<std::string> bootType;
     std::optional<std::string> bootEnable;
     std::optional<std::string> bootAutomaticRetry;
@@ -3275,6 +3280,33 @@ inline void processComputerSystemPatch(
         setBootProperties(asyncResp, computerSystemIndex,
                           patchParams.bootSource, patchParams.bootType,
                           patchParams.bootEnable);
+    }
+    if (patchParams.bootNext)
+    {
+        if (std::optional<std::string> bad =
+                boot_options::validateBootNext(*patchParams.bootNext))
+        {
+            messages::propertyValueIncorrect(asyncResp->res, "BootNext", *bad);
+            return;
+        }
+        boot_options::BootOptionStore::instance().setBootNext(
+            *patchParams.bootNext);
+    }
+    if (patchParams.uefiTarget)
+    {
+        boot_options::BootOptionStore::instance().setUefiTarget(
+            *patchParams.uefiTarget);
+    }
+    if (patchParams.bootOrder)
+    {
+        if (std::optional<std::string> bad =
+                boot_options::validateBootOrder(*patchParams.bootOrder))
+        {
+            messages::propertyValueIncorrect(asyncResp->res, "BootOrder", *bad);
+            return;
+        }
+        boot_options::BootOptionStore::instance().setBootOrder(
+            *patchParams.bootOrder);
     }
     if (patchParams.bootAutomaticRetry)
     {
@@ -3393,6 +3425,9 @@ inline void handleComputerSystemPatch(
             "Boot/BootSourceOverrideEnabled", patchParams.bootEnable,         //
             "Boot/BootSourceOverrideMode", patchParams.bootType,              //
             "Boot/BootSourceOverrideTarget", patchParams.bootSource,          //
+            "Boot/BootOrder", patchParams.bootOrder,                          //
+            "Boot/BootNext", patchParams.bootNext,                            //
+            "Boot/UefiTargetBootSourceOverride", patchParams.uefiTarget,       //
             "Boot/StopBootOnFault", patchParams.stopBootOnFault,              //
             "Boot/TrustedModuleRequiredToBoot",
             patchParams.bootTrustedModuleRequired,                            //
