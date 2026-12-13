@@ -15,10 +15,15 @@
 #include "registries/privilege_registry.hpp"
 #include "utils/sw_utils.hpp"
 
+#include <openssl/evp.h>
+#include <zlib.h>
+
 #include <boost/beast/http/verb.hpp>
 #include <boost/url/format.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <filesystem>
 #include <format>
@@ -27,6 +32,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -66,6 +72,219 @@ inline nlohmann::json readBiosRegistryFile(const std::string& path)
     std::string contents((std::istreambuf_iterator<char>(file)),
                          std::istreambuf_iterator<char>());
     return nlohmann::json::parse(contents, nullptr, false);
+}
+
+// ---- Gzip upload of the registry -------------------------------------------
+// The BIOS image carries the registry gzip-compressed. When the BMC has no copy
+// (new board, factory reset) or a different one, the BIOS sends the blob as is.
+// The BMC decompresses it, checks the sha256 of the result against the one the
+// BIOS sends, and replaces the stored registry only if everything matches.
+
+enum class BiosRegistryStore
+{
+    Stored,
+    BadGzip,
+    BadJson,
+    BadChecksum,
+    WriteFailed,
+};
+
+inline constexpr size_t biosRegistryMaxBytes = 64UL * 1024 * 1024;
+
+inline std::string biosRegistryChecksumFile(const std::string& path)
+{
+    return path + ".sha256";
+}
+
+inline std::optional<std::string> gunzipBiosRegistry(std::string_view gz)
+{
+    z_stream zs{};
+    if (inflateInit2(&zs, 15 + 16) != Z_OK) // gzip framing only
+    {
+        return std::nullopt;
+    }
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(gz.data()));
+    zs.avail_in = static_cast<uInt>(gz.size());
+    std::string out;
+    std::array<char, 65536> chunk{};
+    int rc = Z_OK;
+    while (rc == Z_OK)
+    {
+        zs.next_out = reinterpret_cast<Bytef*>(chunk.data());
+        zs.avail_out = static_cast<uInt>(chunk.size());
+        rc = inflate(&zs, Z_NO_FLUSH);
+        out.append(chunk.data(), chunk.size() - zs.avail_out);
+        if (out.size() > biosRegistryMaxBytes)
+        {
+            rc = Z_DATA_ERROR;
+        }
+    }
+    inflateEnd(&zs);
+    if (rc != Z_STREAM_END)
+    {
+        return std::nullopt;
+    }
+    return out;
+}
+
+inline std::string biosRegistrySha256Hex(std::string_view data)
+{
+    std::array<unsigned char, EVP_MAX_MD_SIZE> md{};
+    unsigned int len = 0;
+    EVP_Digest(data.data(), data.size(), md.data(), &len, EVP_sha256(),
+               nullptr);
+    std::string hex;
+    for (unsigned int i = 0; i < len; i++)
+    {
+        hex += std::format("{:02x}", md[i]);
+    }
+    return hex;
+}
+
+inline bool biosRegistryWriteFile(const std::string& path,
+                                  std::string_view contents)
+{
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open())
+    {
+        return false;
+    }
+    f.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    f.flush();
+    return f.good();
+}
+
+inline BiosRegistryStore storeGzippedBiosRegistry(
+    std::string_view gz, std::string_view sha256, const std::string& path)
+{
+    std::optional<std::string> doc = gunzipBiosRegistry(gz);
+    if (!doc)
+    {
+        return BiosRegistryStore::BadGzip;
+    }
+    std::string expected(sha256);
+    std::ranges::transform(expected, expected.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    std::string actual = biosRegistrySha256Hex(*doc);
+    if (expected != actual)
+    {
+        return BiosRegistryStore::BadChecksum;
+    }
+    if (!nlohmann::json::parse(*doc, nullptr, false).is_object())
+    {
+        return BiosRegistryStore::BadJson;
+    }
+    // Write beside the target and rename, so a reader never sees half a file.
+    std::string checksumPath = biosRegistryChecksumFile(path);
+    std::string tmp = path + ".tmp";
+    std::string checksumTmp = checksumPath + ".tmp";
+    std::error_code ec;
+    if (!biosRegistryWriteFile(tmp, *doc) ||
+        !biosRegistryWriteFile(checksumTmp, actual + "\n"))
+    {
+        std::filesystem::remove(tmp, ec);
+        std::filesystem::remove(checksumTmp, ec);
+        return BiosRegistryStore::WriteFailed;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (!ec)
+    {
+        std::filesystem::rename(checksumTmp, checksumPath, ec);
+    }
+    if (ec)
+    {
+        std::filesystem::remove(tmp, ec);
+        std::filesystem::remove(checksumTmp, ec);
+        return BiosRegistryStore::WriteFailed;
+    }
+    return BiosRegistryStore::Stored;
+}
+
+// The sha256 of the stored registry, or "" when there is none. A registry with
+// no checksum file has no identity, so the BIOS sends its own copy.
+inline std::string storedBiosRegistryIdentity(const std::string& path)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec)
+    {
+        return "";
+    }
+    std::ifstream f(biosRegistryChecksumFile(path));
+    std::string line;
+    if (!f.is_open() || !std::getline(f, line))
+    {
+        return "";
+    }
+    line = line.substr(0, line.find_first_of(" \t\r\n"));
+    if (line.size() != 64 || !std::ranges::all_of(line, [](unsigned char c) {
+            return std::isxdigit(c) != 0;
+        }))
+    {
+        return "";
+    }
+    return line;
+}
+
+// Content-Type of a gzip registry upload: "application/gzip; sha256=<hex>". The
+// media type is matched without regard to case; other parameters are skipped.
+struct GzipUploadType
+{
+    bool isGzip = false;
+    std::string sha256;
+};
+
+inline GzipUploadType parseGzipUploadContentType(std::string_view contentType)
+{
+    GzipUploadType out;
+    size_t semi = contentType.find(';');
+    std::string_view media = contentType.substr(0, semi);
+    while (!media.empty() && (media.back() == ' ' || media.back() == '\t'))
+    {
+        media.remove_suffix(1);
+    }
+    constexpr std::string_view gzip = "application/gzip";
+    if (media.size() != gzip.size() ||
+        !std::ranges::equal(media, gzip, [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) == b;
+        }))
+    {
+        return out;
+    }
+    out.isGzip = true;
+    while (semi != std::string_view::npos)
+    {
+        std::string_view rest = contentType.substr(semi + 1);
+        size_t next = rest.find(';');
+        std::string_view param = rest.substr(0, next);
+        semi = next == std::string_view::npos ? next : semi + 1 + next;
+        while (!param.empty() &&
+               (param.front() == ' ' || param.front() == '\t'))
+        {
+            param.remove_prefix(1);
+        }
+        constexpr std::string_view key = "sha256=";
+        if (param.starts_with(key))
+        {
+            param.remove_prefix(key.size());
+            if (param.size() >= 2 && param.front() == '"' &&
+                param.back() == '"')
+            {
+                param = param.substr(1, param.size() - 2);
+            }
+            out.sha256 = std::string(param);
+        }
+    }
+    return out;
+}
+
+inline bool clearStoredBiosRegistry(const std::string& path)
+{
+    std::error_code ec1;
+    std::error_code ec2;
+    std::filesystem::remove(path, ec1);
+    std::filesystem::remove(biosRegistryChecksumFile(path), ec2);
+    return !ec1 && !ec2;
 }
 
 // The shipped registry can be streamed as is when it is a non-empty regular
@@ -973,6 +1192,32 @@ inline void handleBiosAttributeRegistryPut(
         return;
     }
 
+    GzipUploadType gzipUpload =
+        parseGzipUploadContentType(req.getHeaderValue("Content-Type"));
+    if (gzipUpload.isGzip)
+    {
+        BiosRegistryStore stored = storeGzippedBiosRegistry(
+            req.body(), gzipUpload.sha256, biosRegistryFile);
+        if (stored == BiosRegistryStore::Stored)
+        {
+            asyncResp->res.jsonValue["status"] = "stored";
+            return;
+        }
+        asyncResp->res.result(
+            stored == BiosRegistryStore::WriteFailed
+                ? boost::beast::http::status::internal_server_error
+                : boost::beast::http::status::bad_request);
+        asyncResp->res.jsonValue["status"] = "error";
+        asyncResp->res.jsonValue["message"] =
+            stored == BiosRegistryStore::BadGzip ? "Body is not valid gzip"
+            : stored == BiosRegistryStore::BadChecksum
+                ? "sha256 of the decompressed registry does not match"
+            : stored == BiosRegistryStore::BadJson
+                ? "Decompressed registry is not a JSON object"
+                : "Could not store the registry";
+        return;
+    }
+
     nlohmann::json body =
         nlohmann::json::parse(req.body(), nullptr, false);
     if (body.is_discarded())
@@ -996,6 +1241,53 @@ inline void handleBiosAttributeRegistryPut(
     setBiosRegistryAttributes(asyncResp, table, hostNumber);
 }
 
+// Drops the stored registry (and its identity); the BIOS sends its copy at the
+// next boot. Used to force a refresh.
+inline void handleBiosAttributeRegistryDelete(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+    if (!clearStoredBiosRegistry(biosRegistryFile))
+    {
+        messages::internalError(asyncResp->res);
+        return;
+    }
+    asyncResp->res.result(boost::beast::http::status::no_content);
+}
+
+// The sha256 of the registry the BMC holds ("" when it holds none). The BIOS
+// reads this at boot and sends its own copy only when it differs. Small on
+// purpose: the registry itself is megabytes.
+inline void handleBiosAttributeRegistryIdentityGet(
+    crow::App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+    asyncResp->res.jsonValue["Sha256"] =
+        storedBiosRegistryIdentity(biosRegistryFile);
+}
+
 inline void requestRoutesBiosAttributeRegistry(App& app)
 {
     BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Bios/BiosAttributeRegistry")
@@ -1007,6 +1299,17 @@ inline void requestRoutesBiosAttributeRegistry(App& app)
         .privileges(redfish::privileges::putAttributeRegistry)
         .methods(boost::beast::http::verb::put)(
             std::bind_front(handleBiosAttributeRegistryPut, std::ref(app)));
+
+    BMCWEB_ROUTE(
+        app, "/redfish/v1/Systems/<str>/Bios/BiosAttributeRegistry/Identity")
+        .privileges(redfish::privileges::getBios)
+        .methods(boost::beast::http::verb::get)(std::bind_front(
+            handleBiosAttributeRegistryIdentityGet, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Bios/BiosAttributeRegistry")
+        .privileges(redfish::privileges::putAttributeRegistry)
+        .methods(boost::beast::http::verb::delete_)(
+            std::bind_front(handleBiosAttributeRegistryDelete, std::ref(app)));
 }
 
 inline void handleBiosAttributeRegistryMetadataGet(
