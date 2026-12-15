@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -1001,6 +1002,291 @@ inline void handleProcessorCollectionHead(
         "</redfish/v1/JsonSchemas/ProcessorCollection/ProcessorCollection.json>; rel=describedby");
 }
 
+namespace oob_inject
+{
+constexpr std::string_view actionName = "InjectError";
+constexpr const char* dbusService = "xyz.openbmc_project.ErrorInjection";
+constexpr const char* dbusPath = "/xyz/openbmc_project/ErrorInjection";
+constexpr const char* dbusInterface = "com.amd.ErrorInjection";
+
+// Processor ids are "P<socket>" (P0, P1, ...)
+inline std::optional<uint8_t> socketFromProcessorId(std::string_view id)
+{
+    if (id.size() < 2 || id.front() != 'P')
+    {
+        return std::nullopt;
+    }
+    uint8_t socket = 0;
+    const char* first = std::next(id.data());
+    const char* last =
+        std::next(id.data(), static_cast<std::ptrdiff_t>(id.size()));
+    auto [ptr, ec] = std::from_chars(first, last, socket);
+    if (ec != std::errc() || ptr != last)
+    {
+        return std::nullopt;
+    }
+    return socket;
+}
+
+inline std::string_view dbusErrorName(const sdbusplus::message_t& msg)
+{
+    const sd_bus_error* dbusError = msg.get_error();
+    if (dbusError == nullptr || dbusError->name == nullptr)
+    {
+        return "";
+    }
+    return dbusError->name;
+}
+
+/**
+ * Fill Oem/AMD/ErrorInjection of a Processor: the OutOfBandEnabled mode and
+ * the SupportedErrorTypes of the processor's socket. A failed D-Bus call
+ * (for example host off) only leaves that property out.
+ */
+inline void getErrorInjection(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& processorId)
+{
+    std::optional<uint8_t> socket = socketFromProcessorId(processorId);
+    if (!socket)
+    {
+        return;
+    }
+
+    nlohmann::json& amd = asyncResp->res.jsonValue["Oem"]["AMD"];
+    amd["@odata.type"] = "#AMD_Processor.v1_0_0.AMD_Processor";
+    amd["ErrorInjection"]["@Redfish.WritableProperties"] =
+        nlohmann::json::array_t({"OutOfBandEnabled"});
+
+    asyncResp->res.jsonValue["Actions"]["Oem"]["#AMD_Processor.InjectError"] = {
+        {"target",
+         boost::urls::format(
+             "/redfish/v1/Systems/{}/Processors/{}/Actions/Oem/AMD_Processor.InjectError",
+             BMCWEB_REDFISH_SYSTEM_URI_NAME, processorId)},
+        {"title", "InjectError"}};
+    nlohmann::json& action =
+        asyncResp->res.jsonValue["Actions"]["Oem"]["#AMD_Processor.InjectError"];
+    action["Segment@Redfish.AllowableNumbers"] =
+        nlohmann::json::array_t({"0..7"});
+    action["Bus@Redfish.AllowableNumbers"] =
+        nlohmann::json::array_t({"0..255"});
+    action["Device@Redfish.AllowableNumbers"] =
+        nlohmann::json::array_t({"0..31"});
+    action["Function@Redfish.AllowableNumbers"] =
+        nlohmann::json::array_t({"0..7"});
+
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code& ec,
+                    const std::string& mode) {
+            if (ec)
+            {
+                BMCWEB_LOG_DEBUG("GetOobErrorInjectMode failed: {}",
+                                 ec.message());
+                return;
+            }
+            nlohmann::json& errorInjection =
+                asyncResp->res.jsonValue["Oem"]["AMD"]["ErrorInjection"];
+            if (mode == "com.amd.ErrorInjection.Status.Enabled")
+            {
+                errorInjection["OutOfBandEnabled"] = true;
+            }
+            else if (mode == "com.amd.ErrorInjection.Status.Disabled")
+            {
+                errorInjection["OutOfBandEnabled"] = false;
+            }
+            else
+            {
+                errorInjection["OutOfBandEnabled"] = nullptr;
+            }
+        },
+        dbusService, dbusPath, dbusInterface, "GetOobErrorInjectMode");
+
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code& ec,
+                    const std::vector<std::string>& supported) {
+            if (ec)
+            {
+                BMCWEB_LOG_DEBUG("GetOobErrorTypes failed: {}", ec.message());
+                return;
+            }
+            // The error injection service reports the AMD_Processor ErrorType
+            // values that can be injected out of band
+            asyncResp->res.jsonValue["Oem"]["AMD"]["ErrorInjection"]
+                                    ["SupportedErrorTypes"] = supported;
+            asyncResp->res
+                .jsonValue["Actions"]["Oem"]["#AMD_Processor.InjectError"]
+                          ["ErrorType@Redfish.AllowableValues"] = supported;
+        },
+        dbusService, dbusPath, dbusInterface, "GetOobErrorTypes");
+}
+
+/**
+ * PATCH of Oem/AMD/ErrorInjection/OutOfBandEnabled. The new mode takes
+ * effect on the next reset, which the user performs.
+ */
+inline void setErrorInjectionMode(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& processorId, bool enable)
+{
+    std::optional<uint8_t> socket = socketFromProcessorId(processorId);
+    if (!socket)
+    {
+        messages::resourceNotFound(asyncResp->res, "Processor", processorId);
+        return;
+    }
+
+    crow::connections::systemBus->async_method_call(
+        [asyncResp](const boost::system::error_code& ec,
+                    const sdbusplus::message_t& msg) {
+            if (!ec)
+            {
+                // Short body so the caller sees the request was accepted
+                // (otherwise bmcweb answers 204 with an empty body).
+                messages::success(asyncResp->res);
+                return;
+            }
+            if (ec)
+            {
+                std::string_view errorName = dbusErrorName(msg);
+                BMCWEB_LOG_ERROR("SetOobErrorInjectMode failed: {} {}",
+                                 ec.message(), errorName);
+                if (errorName ==
+                    "xyz.openbmc_project.Common.Error.Unavailable")
+                {
+                    messages::serviceTemporarilyUnavailable(asyncResp->res,
+                                                            "10");
+                }
+                else if (errorName ==
+                             "xyz.openbmc_project.Common.Error.NotAllowed" ||
+                         errorName ==
+                             "xyz.openbmc_project.Common.Error.UnsupportedRequest")
+                {
+                    messages::propertyNotWritable(asyncResp->res,
+                                                  "OutOfBandEnabled");
+                }
+                else
+                {
+                    messages::internalError(asyncResp->res);
+                }
+                return;
+            }
+        },
+        dbusService, dbusPath, dbusInterface, "SetOobErrorInjectMode", *socket,
+        enable);
+}
+
+inline void afterInjectError(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& errorType, const boost::system::error_code& ec,
+    const sdbusplus::message_t& msg)
+{
+    if (ec)
+    {
+        std::string_view errorName = dbusErrorName(msg);
+        BMCWEB_LOG_ERROR("InjectError D-Bus call failed: {} {}", ec.message(),
+                         errorName);
+        if (errorName == "xyz.openbmc_project.Common.Error.InvalidArgument")
+        {
+            messages::actionParameterValueError(asyncResp->res, errorType,
+                                                "ErrorType");
+        }
+        else if (errorName == "xyz.openbmc_project.Common.Error.Unavailable")
+        {
+            messages::serviceTemporarilyUnavailable(asyncResp->res, "10");
+        }
+        else if (errorName == "xyz.openbmc_project.Common.Error.NotAllowed")
+        {
+            messages::serviceDisabled(asyncResp->res, "OOB error injection");
+        }
+        else if (errorName ==
+                 "xyz.openbmc_project.Common.Error.UnsupportedRequest")
+        {
+            messages::actionNotSupported(asyncResp->res, actionName);
+            asyncResp->res.result(boost::beast::http::status::not_implemented);
+        }
+        else
+        {
+            messages::internalError(asyncResp->res);
+        }
+        return;
+    }
+
+    messages::success(asyncResp->res);
+}
+
+inline void handleProcessorInjectErrorPost(
+    App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName, const std::string& processorId)
+{
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+    if (systemName != BMCWEB_REDFISH_SYSTEM_URI_NAME)
+    {
+        messages::resourceNotFound(asyncResp->res, "ComputerSystem",
+                                   systemName);
+        return;
+    }
+    std::optional<uint8_t> socket = socketFromProcessorId(processorId);
+    if (!socket)
+    {
+        messages::resourceNotFound(asyncResp->res, "Processor", processorId);
+        return;
+    }
+
+    std::string errorType;
+    std::optional<uint8_t> segment;
+    std::optional<uint8_t> bus;
+    std::optional<uint8_t> device;
+    std::optional<uint8_t> function;
+    if (!json_util::readJsonAction( //
+            req, asyncResp->res,    //
+            "Bus", bus,             //
+            "Device", device,       //
+            "ErrorType", errorType, //
+            "Function", function,   //
+            "Segment", segment      //
+            ))
+    {
+        return;
+    }
+
+    // The PCI target is either given completely or not at all. Whether the
+    // error type needs it is checked by the error injection service.
+    const std::array<std::pair<std::string_view, const std::optional<uint8_t>*>,
+                     4>
+        target{{{"Segment", &segment},
+                {"Bus", &bus},
+                {"Device", &device},
+                {"Function", &function}}};
+    const bool hasPciTarget = std::ranges::any_of(
+        target, [](const auto& entry) { return entry.second->has_value(); });
+    if (hasPciTarget)
+    {
+        for (const auto& [name, value] : target)
+        {
+            if (!value->has_value())
+            {
+                messages::actionParameterMissing(asyncResp->res, actionName,
+                                                 name);
+                return;
+            }
+        }
+    }
+
+    crow::connections::systemBus->async_method_call(
+        [asyncResp, errorType](const boost::system::error_code& ec,
+                               const sdbusplus::message_t& msg) {
+            afterInjectError(asyncResp, errorType, ec, msg);
+        },
+        dbusService, dbusPath, dbusInterface, "InjectError", *socket, errorType,
+        hasPciTarget, segment.value_or(0), bus.value_or(0), device.value_or(0),
+        function.value_or(0));
+}
+} // namespace oob_inject
+
 inline void handleProcessorGet(
     App& app, const crow::Request& req,
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
@@ -1026,15 +1312,13 @@ inline void handleProcessorGet(
 
     getProcessorObject(
         asyncResp, processorId,
-        std::bind_front(getProcessorData, asyncResp, processorId));
+        [asyncResp, processorId](
+            const std::string& objectPath,
+            const dbus::utility::MapperServiceMap& serviceMap) {
+            getProcessorData(asyncResp, processorId, objectPath, serviceMap);
+            oob_inject::getErrorInjection(asyncResp, processorId);
+        });
 
-    asyncResp->res.jsonValue["Actions"]["Oem"] = {
-        {"#Processor.OobErrorInjectionMode",
-         {{"target", "/redfish/v1/Systems/system/Processors/" + processorId +
-                         "/Actions/Oem/Processor.OobErrorInjectionMode"}}},
-        {"#Processor.SupportedErrorTypes",
-         {{"target", "/redfish/v1/Systems/system/Processors/" + processorId +
-                         "/Actions/Oem/Processor.SupportedErrorTypes"}}}};
     asyncResp->res.jsonValue["Oem"]["AMD"]["SocConfiguration"]["@odata.id"] =
         boost::urls::format(
             "/redfish/v1/Systems/{}/Processors/{}/Oem/AMD/SocConfiguration/Token",
@@ -1045,7 +1329,8 @@ inline void doPatchProcessor(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const std::string& processorId,
     const std::optional<boost::urls::url>& appliedConfigUri,
-    std::optional<bool> locationIndicatorActive, const std::string& objectPath,
+    std::optional<bool> locationIndicatorActive,
+    std::optional<bool> outOfBandEnabled, const std::string& objectPath,
     const dbus::utility::MapperServiceMap& serviceMap)
 {
     if (appliedConfigUri)
@@ -1059,6 +1344,12 @@ inline void doPatchProcessor(
         // Utility function handles reporting errors
         setLocationIndicatorActive(asyncResp, objectPath,
                                    *locationIndicatorActive);
+    }
+
+    if (outOfBandEnabled)
+    {
+        oob_inject::setErrorInjectionMode(asyncResp, processorId,
+                                          *outOfBandEnabled);
     }
 }
 
@@ -1087,10 +1378,12 @@ inline void handleProcessorPatch(
 
     std::optional<std::string> appliedConfigStr;
     std::optional<bool> locationIndicatorActive;
+    std::optional<bool> outOfBandEnabled;
     if (!json_util::readJsonPatch(
             req, asyncResp->res,                                  //
             "AppliedOperatingConfig/@odata.id", appliedConfigStr, //
-            "LocationIndicatorActive", locationIndicatorActive    //
+            "LocationIndicatorActive", locationIndicatorActive,   //
+            "Oem/AMD/ErrorInjection/OutOfBandEnabled", outOfBandEnabled //
             ))
     {
         return;
@@ -1114,7 +1407,8 @@ inline void handleProcessorPatch(
     getProcessorObject(
         asyncResp, processorId,
         std::bind_front(doPatchProcessor, asyncResp, processorId,
-                        appliedConfigUri, locationIndicatorActive));
+                        appliedConfigUri, locationIndicatorActive,
+                        outOfBandEnabled));
 }
 
 inline void handleProcessorCollectionGet(
@@ -1190,131 +1484,14 @@ inline void requestRoutesProcessor(App& app)
             std::bind_front(handleProcessorPatch, std::ref(app)));
 }
 
-inline void requestRoutesOobErrorInjection(App& app)
+inline void requestRoutesProcessorInjectError(App& app)
 {
-    /**
-     * Functions triggers appropriate requests on DBus
-     */
-
     BMCWEB_ROUTE(
         app,
-        "/redfish/v1/Systems/<str>/Processors/<str>/Actions/Oem/Processor.OobErrorInjectionMode")
-        .privileges(redfish::privileges::headProcessor)
-        .methods(boost::beast::http::verb::head)(
-            std::bind_front(handleProcessorHead, std::ref(app)));
-
-    BMCWEB_ROUTE(
-        app,
-        "/redfish/v1/Systems/<str>/Processors/<str>/Actions/Oem/Processor.OobErrorInjectionMode")
-        .privileges(redfish::privileges::getProcessor)
-        .methods(boost::beast::http::verb::get)(
-            [&app](const crow::Request& req,
-                   const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
-                   const std::string&, const std::string& processorId) {
-                if (!redfish::setUpRedfishRoute(app, req, asyncResp))
-                {
-                    return;
-                }
-
-                // Check if there is required param, truly entering this shall
-                // be impossible
-                asyncResp->res.jsonValue["@odata.type"] =
-                    "#Processor.v1_11_0.Processor";
-                asyncResp->res.jsonValue["@odata.id"] =
-                    "/redfish/v1/Systems/system/Processors/" + processorId +
-                    "Actions/Oem/Processor.OobErrorInjectionMode";
-                std::string errorInjectionInterface = "com.amd.ErrorInjection";
-
-                crow::connections::systemBus->async_method_call(
-                    [asyncResp](const boost::system::error_code ec,
-                                const std::string& oobErrorInjectionMode) {
-                        if (ec)
-                        {
-                            messages::internalError(asyncResp->res);
-                            return;
-                        }
-
-                        if (oobErrorInjectionMode.empty())
-                        {
-                            // illegal value
-                            messages::generalError(asyncResp->res);
-                            return;
-                        }
-
-                        if (oobErrorInjectionMode ==
-                            "com.amd.ErrorInjection.Status.Enabled")
-                        {
-                            asyncResp->res.jsonValue["OobErrorInjectionMode"] =
-                                "Enabled";
-                        }
-                        else if (oobErrorInjectionMode ==
-                                 "com.amd.ErrorInjection.Status.Disabled")
-                        {
-                            asyncResp->res.jsonValue["OobErrorInjectionMode"] =
-                                "Disabled";
-                        }
-                        else
-                        {
-                            asyncResp->res.jsonValue["OobErrorInjectionMode"] =
-                                "Unknown";
-                        }
-                    },
-                    "xyz.openbmc_project.ErrorInjection",
-                    "/xyz/openbmc_project/ErrorInjection",
-                    errorInjectionInterface, "GetOobErrorInjectMode");
-            });
-
-    BMCWEB_ROUTE(
-        app,
-        "/redfish/v1/Systems/<str>/Processors/<str>/Actions/Oem/Processor.SupportedErrorTypes")
-        .privileges(redfish::privileges::headProcessor)
-        .methods(boost::beast::http::verb::head)(
-            std::bind_front(handleProcessorHead, std::ref(app)));
-
-    BMCWEB_ROUTE(
-        app,
-        "/redfish/v1/Systems/<str>/Processors/<str>/Actions/Oem/Processor.SupportedErrorTypes")
-        .privileges(redfish::privileges::getProcessor)
-        .methods(boost::beast::http::verb::get)(
-            [&app](const crow::Request& req,
-                   const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
-                   const std::string&, const std::string& processorId) {
-                if (!redfish::setUpRedfishRoute(app, req, asyncResp))
-                {
-                    return;
-                }
-
-                asyncResp->res.jsonValue["@odata.type"] =
-                    "#Processor.v1_11_0.Processor";
-                asyncResp->res.jsonValue["@odata.id"] =
-                    "/redfish/v1/Systems/system/Processors/" + processorId +
-                    "/Actions/Oem/Processor.SupportedErrorTypes";
-
-                std::string errorInjectionInterface = "com.amd.ErrorInjection";
-
-                crow::connections::systemBus->async_method_call(
-                    [asyncResp](
-                        const boost::system::error_code ec,
-                        const std::vector<std::string>& supportedErrors) {
-                        if (ec)
-                        {
-                            messages::internalError(asyncResp->res);
-                            return;
-                        }
-
-                        if (supportedErrors.empty())
-                        {
-                            messages::generalError(asyncResp->res);
-                            return;
-                        }
-
-                        asyncResp->res.jsonValue["SupportedErrorTypes"] =
-                            supportedErrors;
-                    },
-                    "xyz.openbmc_project.ErrorInjection",
-                    "/xyz/openbmc_project/ErrorInjection",
-                    errorInjectionInterface, "GetOobErrorTypes");
-            });
-};
+        "/redfish/v1/Systems/<str>/Processors/<str>/Actions/Oem/AMD_Processor.InjectError")
+        .privileges(redfish::privileges::postProcessor)
+        .methods(boost::beast::http::verb::post)(std::bind_front(
+            oob_inject::handleProcessorInjectErrorPost, std::ref(app)));
+}
 
 } // namespace redfish
