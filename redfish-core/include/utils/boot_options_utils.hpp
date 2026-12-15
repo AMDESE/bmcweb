@@ -384,5 +384,53 @@ inline std::optional<std::string> validateBootNext(const std::string& value)
     return value;
 }
 
+/**
+ * @brief DMTF BootSource value "UefiBootNext": boot the option named in
+ * Boot.BootNext. It is only offered, and only accepted as a
+ * BootSourceOverrideTarget, while a BootNext is pending.
+ */
+inline constexpr std::string_view uefiBootNextTarget = "UefiBootNext";
+
+inline bool uefiBootNextPending(const std::string& bootNext)
+{
+    return !bootNext.empty();
+}
+
+enum class UefiBootNextCheck
+{
+    Ok,
+    NoBootNext,
+    EnabledNotOnce,
+};
+
+/**
+ * @brief The BootNext a request will leave in effect: the value sent in the
+ * same request when there is one, otherwise the stored value.
+ */
+inline std::string effectiveBootNext(
+    const std::optional<std::string>& requested, const std::string& stored)
+{
+    return requested ? *requested : stored;
+}
+
+/**
+ * @brief Validate BootSourceOverrideTarget=UefiBootNext. BootNext is a
+ * one-time boot, so the override needs a pending BootNext and must not ask
+ * for anything but Once (or leave BootSourceOverrideEnabled out).
+ */
+inline UefiBootNextCheck checkUefiBootNextTarget(
+    const std::string& bootNext, const std::optional<std::string>& enabled)
+{
+    if (!uefiBootNextPending(bootNext))
+    {
+        return UefiBootNextCheck::NoBootNext;
+    }
+    if (enabled && *enabled != "Once")
+    {
+        return UefiBootNextCheck::EnabledNotOnce;
+    }
+    return UefiBootNextCheck::Ok;
+}
+
 } // namespace boot_options
 } // namespace redfish
