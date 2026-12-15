@@ -203,7 +203,7 @@ RedfishService::RedfishService(App& app)
     }
 
     requestRoutesProcessor(app);
-    requestRoutesOobErrorInjection(app);
+    requestRoutesProcessorInjectError(app);
     requestRoutesOperatingConfig(app);
     requestRoutesMemory(app);
 
