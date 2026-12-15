@@ -3308,13 +3308,14 @@ inline void processComputerSystemPatch(
             case boot_options::UefiBootNextCheck::Ok:
                 break;
             case boot_options::UefiBootNextCheck::NoBootNext:
-                messages::propertyValueIncorrect(
-                    asyncResp->res, "BootSourceOverrideTarget", *overrideSource);
+                messages::propertyValueIncorrect(asyncResp->res,
+                                                 "BootSourceOverrideTarget",
+                                                 *overrideSource);
                 return;
             case boot_options::UefiBootNextCheck::EnabledNotOnce:
-                messages::propertyValueIncorrect(
-                    asyncResp->res, "BootSourceOverrideEnabled",
-                    *patchParams.bootEnable);
+                messages::propertyValueIncorrect(asyncResp->res,
+                                                 "BootSourceOverrideEnabled",
+                                                 *patchParams.bootEnable);
                 return;
         }
         overrideSource.reset();
