@@ -784,7 +784,10 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
 
         if (!isRoot)
         {
-            std::string fullUri = std::string(req.target());
+            // Use path only — query strings must not affect URI matching or
+            // PATCH validation (e.g. ?foo=bar must not bypass DramBootTimePPR
+            // checks by making subUri != dramBootTimePprSubUri).
+            std::string fullUri(req.url().encoded_path());
             std::string remaining = fullUri.substr(baseUri.length());
             subUri = trimLeadingSlash(remaining);
         }
@@ -1173,8 +1176,15 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
 
         std::string odataType;
         std::string resourceName;
+        std::string odataId = baseUri;
 
-        if (schema == procSchemaName)
+        if (subUri == dramBootTimePprSubUri)
+        {
+            odataType = "#DramBootTimePPR.DramBootTimePPR";
+            resourceName = "DRAM Boot Time PPR";
+            odataId = baseUri + "/" + dramBootTimePprSubUri;
+        }
+        else if (schema == procSchemaName)
         {
             odataType = "#AmdSocConfiguration.AmdSocConfiguration";
             resourceName = "AMD SoC Configuration";
@@ -1194,7 +1204,7 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
 
         auto& json = asyncResp->res.jsonValue;
         json["@odata.type"] = odataType;
-        json["@odata.id"] = baseUri;
+        json["@odata.id"] = odataId;
         json["Name"] = resourceName;
 
         asyncResp->res.result(boost::beast::http::status::ok);
@@ -1213,9 +1223,10 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
      * buildResourceResponse().
      *   - If `isRoot` is false, no action is taken; the destructor sends a
      * fallback collection response.
+     * - For HEAD requests:
+     *   - Returns Allow headers and HTTP 200 without a body.
      * - For PATCH requests:
-     *   - Responds with a placeholder indicating unsupported Time-of-Day (TOD)
-     * logic.
+     *   - Starts an RDE UPDATE (with validation for cached record URIs).
      * - For unsupported verbs:
      *   - Responds with `MethodNotAllowed`.
      *
@@ -1234,6 +1245,16 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
                 return;
             }
             operationGet(self);
+        }
+        else if (verb == boost::beast::http::verb::head)
+        {
+            // HEAD is registered with GET/PATCH. Return resource headers only;
+            // do not start an RDE READ (expensive) or emit a body.
+            BMCWEB_LOG_DEBUG("RDE: Handling HEAD for device {}", deviceUUID);
+            asyncResp->res.addHeader(boost::beast::http::field::allow,
+                                     "GET, HEAD, PATCH");
+            asyncResp->res.result(boost::beast::http::status::ok);
+            responseSent = true;
         }
         else if (verb == boost::beast::http::verb::patch)
         {
@@ -1489,7 +1510,14 @@ class RDEServiceHandler : public std::enable_shared_from_this<RDEServiceHandler>
                         self->deviceUUID, self->subUri);
 
         nlohmann::json jsonPayload;
-        if (parseRequestAsJson(self->request, jsonPayload) !=
+        // 64 DramBootTimePPR entries with all fields contain ~3,267 JSON
+        // values, exceeding the default 500-value SAX limit.
+        constexpr int dramBootTimePprMaxJsonValues = 4096;
+        const int maxJsonValues =
+            (self->subUri == dramBootTimePprSubUri)
+                ? dramBootTimePprMaxJsonValues
+                : details::BmcwebSaxParse::defaultMaxValues;
+        if (parseRequestAsJson(self->request, jsonPayload, maxJsonValues) !=
             JsonParseResult::Success)
         {
             BMCWEB_LOG_ERROR("RDE: JSON parse error in PATCH body");
