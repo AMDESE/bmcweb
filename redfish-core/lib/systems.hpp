@@ -919,17 +919,6 @@ inline void getBootOverrideMode(
                         .jsonValue["Boot"]["BootSourceOverrideTarget"] = rfMode;
                 }
             }
-            else if (boot_options::uefiBootNextPending(
-                         boot_options::BootOptionStore::instance()
-                             .getBootNext()) &&
-                     asyncResp->res.jsonValue["Boot"].value(
-                         "BootSourceOverrideTarget", "None") == "None")
-            {
-                // No platform override is active and a one-time boot option
-                // is pending: that is the DMTF UefiBootNext target.
-                asyncResp->res.jsonValue["Boot"]["BootSourceOverrideTarget"] =
-                    boot_options::uefiBootNextTarget;
-            }
         });
 }
 
@@ -1001,10 +990,7 @@ inline void processBootOverrideEnable(
     if (!bootOverrideEnableSetting)
     {
         asyncResp->res.jsonValue["Boot"]["BootSourceOverrideEnabled"] =
-            boot_options::uefiBootNextPending(
-                boot_options::BootOptionStore::instance().getBootNext())
-                ? "Once"
-                : "Disabled";
+            "Disabled";
         return;
     }
 
