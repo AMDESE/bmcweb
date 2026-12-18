@@ -3227,7 +3227,7 @@ struct PatchParams
     std::optional<std::string> wdtTimeOutAction;
     std::optional<std::string> bootSource;
     std::optional<std::vector<std::string>> bootOrder;
-    std::optional<std::string> bootNext;
+    std::optional<boot_options::BootNextPatch> bootNext;
     std::optional<std::string> uefiTarget;
     std::optional<std::string> bootType;
     std::optional<std::string> bootEnable;
@@ -3268,26 +3268,32 @@ inline void processComputerSystemPatch(
         }
     }
 
-    if (patchParams.assetTag)
-    {
-        setAssetTag(asyncResp, *patchParams.assetTag);
-    }
-
-    if (patchParams.wdtEnable || patchParams.wdtTimeOutAction)
-    {
-        setWDTProperties(asyncResp, patchParams.wdtEnable,
-                         patchParams.wdtTimeOutAction);
-    }
-
+    // Validate every boot property before anything is applied: a rejected
+    // request must change nothing.
     std::optional<std::string> overrideSource = patchParams.bootSource;
     std::optional<std::string> overrideEnable = patchParams.bootEnable;
+    std::optional<std::string> requestedBootNext;
+    if (patchParams.bootNext)
+    {
+        requestedBootNext =
+            boot_options::bootNextFromPatch(*patchParams.bootNext);
+    }
+    if (std::optional<boot_options::BootPatchError> bad =
+            boot_options::validateBootPatch(
+                patchParams.bootOrder, requestedBootNext,
+                boot_options::BootOptionStore::instance()))
+    {
+        messages::propertyValueIncorrect(asyncResp->res, bad->property,
+                                         bad->value);
+        return;
+    }
     if (overrideSource && *overrideSource == boot_options::uefiBootNextTarget)
     {
         // UefiBootNext means "boot the option named in BootNext": no platform
         // (D-Bus) override is written for it.
         switch (boot_options::checkUefiBootNextTarget(
             boot_options::effectiveBootNext(
-                patchParams.bootNext,
+                requestedBootNext,
                 boot_options::BootOptionStore::instance().getBootNext()),
             patchParams.bootEnable))
         {
@@ -3308,21 +3314,26 @@ inline void processComputerSystemPatch(
         overrideEnable.reset();
     }
 
+    if (patchParams.assetTag)
+    {
+        setAssetTag(asyncResp, *patchParams.assetTag);
+    }
+
+    if (patchParams.wdtEnable || patchParams.wdtTimeOutAction)
+    {
+        setWDTProperties(asyncResp, patchParams.wdtEnable,
+                         patchParams.wdtTimeOutAction);
+    }
+
     if (overrideSource || patchParams.bootType || overrideEnable)
     {
         setBootProperties(asyncResp, computerSystemIndex, overrideSource,
                           patchParams.bootType, overrideEnable);
     }
-    if (patchParams.bootNext)
+    if (requestedBootNext)
     {
-        if (std::optional<std::string> bad =
-                boot_options::validateBootNext(*patchParams.bootNext))
-        {
-            messages::propertyValueIncorrect(asyncResp->res, "BootNext", *bad);
-            return;
-        }
         boot_options::BootOptionStore::instance().setBootNext(
-            *patchParams.bootNext);
+            *requestedBootNext);
     }
     if (patchParams.uefiTarget)
     {
@@ -3331,12 +3342,6 @@ inline void processComputerSystemPatch(
     }
     if (patchParams.bootOrder)
     {
-        if (std::optional<std::string> bad =
-                boot_options::validateBootOrder(*patchParams.bootOrder))
-        {
-            messages::propertyValueIncorrect(asyncResp->res, "BootOrder", *bad);
-            return;
-        }
         boot_options::BootOptionStore::instance().setBootOrder(
             *patchParams.bootOrder);
     }

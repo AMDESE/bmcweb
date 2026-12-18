@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace redfish
@@ -430,6 +431,70 @@ inline UefiBootNextCheck checkUefiBootNextTarget(
         return UefiBootNextCheck::EnabledNotOnce;
     }
     return UefiBootNextCheck::Ok;
+}
+
+/**
+ * @brief Boot.BootNext as sent in a PATCH: a reference, or null to clear it
+ * (GET reports null when no BootNext is pending).
+ */
+using BootNextPatch = std::variant<std::string, std::nullptr_t>;
+
+/** @return the BootNext string a PATCH value stands for; null clears it. */
+inline std::string bootNextFromPatch(const BootNextPatch& patch)
+{
+    if (const std::string* value = std::get_if<std::string>(&patch))
+    {
+        return *value;
+    }
+    return "";
+}
+
+struct BootPatchError
+{
+    std::string property;
+    std::string value;
+};
+
+/**
+ * @brief Validate the boot properties of a system PATCH before anything is
+ * applied, so a rejected request changes nothing.
+ *
+ * BootNext must be empty or a well-formed reference. BootOrder entries must be
+ * well-formed and unique, and, once the BIOS has published its boot options,
+ * must name a known option. The BIOS remains the authority on what order it
+ * applies.
+ *
+ * @return the first offending property and value, or nullopt when acceptable.
+ */
+inline std::optional<BootPatchError> validateBootPatch(
+    const std::optional<std::vector<std::string>>& order,
+    const std::optional<std::string>& bootNext, const BootOptionStore& store)
+{
+    if (bootNext)
+    {
+        if (std::optional<std::string> bad = validateBootNext(*bootNext))
+        {
+            return BootPatchError{"BootNext", *bad};
+        }
+    }
+    if (order)
+    {
+        if (std::optional<std::string> bad = validateBootOrder(*order))
+        {
+            return BootPatchError{"BootOrder", *bad};
+        }
+        if (!store.list().empty())
+        {
+            for (const std::string& reference : *order)
+            {
+                if (!store.find(reference))
+                {
+                    return BootPatchError{"BootOrder", reference};
+                }
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace boot_options

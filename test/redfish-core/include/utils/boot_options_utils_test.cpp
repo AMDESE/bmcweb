@@ -266,6 +266,77 @@ TEST(BootOptionsUtils, EffectiveBootNextPrefersTheValueInTheSameRequest)
     EXPECT_EQ(effectiveBootNext(std::string(""), "Boot0001"), "");
 }
 
+BootOptionRecord makeRecord(const std::string& reference)
+{
+    BootOptionRecord record;
+    record.reference = reference;
+    return record;
+}
+
+TEST(BootOptionsUtils, BootPatchValidationAcceptsAValidPatch)
+{
+    BootOptionStore store;
+    store.put(makeRecord("Boot0001"));
+    store.put(makeRecord("Boot0002"));
+    EXPECT_FALSE(
+        validateBootPatch(std::vector<std::string>{"Boot0002", "Boot0001"},
+                          std::string("Boot0001"), store));
+    EXPECT_FALSE(validateBootPatch(std::nullopt, std::nullopt, store));
+}
+
+TEST(BootOptionsUtils, BootPatchValidationRejectsABadBootNext)
+{
+    BootOptionStore store;
+    std::optional<BootPatchError> err =
+        validateBootPatch(std::nullopt, std::string("nonsense"), store);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->property, "BootNext");
+    EXPECT_EQ(err->value, "nonsense");
+}
+
+TEST(BootOptionsUtils, BootPatchValidationRejectsADuplicateBootOrder)
+{
+    BootOptionStore store;
+    std::optional<BootPatchError> err = validateBootPatch(
+        std::vector<std::string>{"Boot0001", "Boot0001"}, std::nullopt, store);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->property, "BootOrder");
+    EXPECT_EQ(err->value, "Boot0001");
+}
+
+TEST(BootOptionsUtils, BootPatchValidationRejectsUnknownOptionsOnceKnown)
+{
+    BootOptionStore store;
+    // No options published yet: the BIOS sends system properties first, so a
+    // well-formed order is accepted.
+    EXPECT_FALSE(validateBootPatch(std::vector<std::string>{"Boot0009"},
+                                   std::nullopt, store));
+    store.put(makeRecord("Boot0001"));
+    std::optional<BootPatchError> err = validateBootPatch(
+        std::vector<std::string>{"Boot0001", "Boot0009"}, std::nullopt, store);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->property, "BootOrder");
+    EXPECT_EQ(err->value, "Boot0009");
+}
+
+TEST(BootOptionsUtils, BootPatchValidationReportsBootNextBeforeBootOrder)
+{
+    BootOptionStore store;
+    std::optional<BootPatchError> err =
+        validateBootPatch(std::vector<std::string>{"Boot0001", "Boot0001"},
+                          std::string("bad"), store);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->property, "BootNext");
+}
+
+TEST(BootOptionsUtils, BootNextPatchAcceptsNullAsClear)
+{
+    EXPECT_EQ(bootNextFromPatch(BootNextPatch(nullptr)), "");
+    EXPECT_EQ(bootNextFromPatch(BootNextPatch(std::string("Boot0010"))),
+              "Boot0010");
+    EXPECT_EQ(bootNextFromPatch(BootNextPatch(std::string(""))), "");
+}
+
 } // namespace
 } // namespace boot_options
 } // namespace redfish
