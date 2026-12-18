@@ -899,11 +899,6 @@ inline void getBootOverrideMode(
             allowed.emplace_back("Diags");
             allowed.emplace_back("BiosSetup");
             allowed.emplace_back("Usb");
-            if (boot_options::uefiBootNextPending(
-                    boot_options::BootOptionStore::instance().getBootNext()))
-            {
-                allowed.emplace_back(boot_options::uefiBootNextTarget);
-            }
 
             asyncResp->res
                 .jsonValue["Boot"]
@@ -3270,8 +3265,6 @@ inline void processComputerSystemPatch(
 
     // Validate every boot property before anything is applied: a rejected
     // request must change nothing.
-    std::optional<std::string> overrideSource = patchParams.bootSource;
-    std::optional<std::string> overrideEnable = patchParams.bootEnable;
     std::optional<std::string> requestedBootNext;
     if (patchParams.bootNext)
     {
@@ -3287,32 +3280,6 @@ inline void processComputerSystemPatch(
                                          bad->value);
         return;
     }
-    if (overrideSource && *overrideSource == boot_options::uefiBootNextTarget)
-    {
-        // UefiBootNext means "boot the option named in BootNext": no platform
-        // (D-Bus) override is written for it.
-        switch (boot_options::checkUefiBootNextTarget(
-            boot_options::effectiveBootNext(
-                requestedBootNext,
-                boot_options::BootOptionStore::instance().getBootNext()),
-            patchParams.bootEnable))
-        {
-            case boot_options::UefiBootNextCheck::Ok:
-                break;
-            case boot_options::UefiBootNextCheck::NoBootNext:
-                messages::propertyValueIncorrect(asyncResp->res,
-                                                 "BootSourceOverrideTarget",
-                                                 *overrideSource);
-                return;
-            case boot_options::UefiBootNextCheck::EnabledNotOnce:
-                messages::propertyValueIncorrect(asyncResp->res,
-                                                 "BootSourceOverrideEnabled",
-                                                 *patchParams.bootEnable);
-                return;
-        }
-        overrideSource.reset();
-        overrideEnable.reset();
-    }
 
     if (patchParams.assetTag)
     {
@@ -3325,10 +3292,12 @@ inline void processComputerSystemPatch(
                          patchParams.wdtTimeOutAction);
     }
 
-    if (overrideSource || patchParams.bootType || overrideEnable)
+    if (patchParams.bootSource || patchParams.bootType ||
+        patchParams.bootEnable)
     {
-        setBootProperties(asyncResp, computerSystemIndex, overrideSource,
-                          patchParams.bootType, overrideEnable);
+        setBootProperties(asyncResp, computerSystemIndex,
+                          patchParams.bootSource, patchParams.bootType,
+                          patchParams.bootEnable);
     }
     if (requestedBootNext)
     {

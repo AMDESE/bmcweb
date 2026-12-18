@@ -232,40 +232,6 @@ TEST(BootOptionsUtils, StorePutFindEraseAndBootOrder)
     EXPECT_FALSE(store.find("Boot0002").has_value());
 }
 
-TEST(BootOptionsUtils, UefiBootNextIsListedOnlyWhileABootNextIsPending)
-{
-    EXPECT_FALSE(uefiBootNextPending(""));
-    EXPECT_TRUE(uefiBootNextPending("Boot0010"));
-}
-
-TEST(BootOptionsUtils, UefiBootNextTargetNeedsAPendingBootNext)
-{
-    EXPECT_EQ(checkUefiBootNextTarget("", std::nullopt),
-              UefiBootNextCheck::NoBootNext);
-    EXPECT_EQ(checkUefiBootNextTarget("", "Once"),
-              UefiBootNextCheck::NoBootNext);
-    EXPECT_EQ(checkUefiBootNextTarget("Boot0010", std::nullopt),
-              UefiBootNextCheck::Ok);
-    EXPECT_EQ(checkUefiBootNextTarget("Boot0010", "Once"),
-              UefiBootNextCheck::Ok);
-}
-
-TEST(BootOptionsUtils, UefiBootNextTargetIsOneTimeOnly)
-{
-    EXPECT_EQ(checkUefiBootNextTarget("Boot0010", "Continuous"),
-              UefiBootNextCheck::EnabledNotOnce);
-    EXPECT_EQ(checkUefiBootNextTarget("Boot0010", "Disabled"),
-              UefiBootNextCheck::EnabledNotOnce);
-}
-
-TEST(BootOptionsUtils, EffectiveBootNextPrefersTheValueInTheSameRequest)
-{
-    EXPECT_EQ(effectiveBootNext(std::nullopt, "Boot0001"), "Boot0001");
-    EXPECT_EQ(effectiveBootNext(std::string("Boot0010"), "Boot0001"),
-              "Boot0010");
-    EXPECT_EQ(effectiveBootNext(std::string(""), "Boot0001"), "");
-}
-
 BootOptionRecord makeRecord(const std::string& reference)
 {
     BootOptionRecord record;
