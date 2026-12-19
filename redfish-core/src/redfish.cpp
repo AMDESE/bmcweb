@@ -9,6 +9,7 @@
 #include "app.hpp"
 #include "assembly.hpp"
 #include "bios.hpp"
+#include "boot_options.hpp"
 #include "cable.hpp"
 #include "certificate_service.hpp"
 #include "chassis.hpp"
@@ -213,6 +214,7 @@ RedfishService::RedfishService(App& app)
     requestRoutesBiosReset(app);
     requestRoutesBiosSettings(app);
     requestRoutesBiosAttributeRegistry(app);
+    requestRoutesBootOptions(app);
 
     if constexpr (BMCWEB_VM_NBDPROXY)
     {
