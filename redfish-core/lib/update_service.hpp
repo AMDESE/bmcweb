@@ -1460,6 +1460,11 @@ inline void handleUpdateServiceFirmwareInventoryGetCallback(
         {
             sw_util::getVRBundleFw(asyncResp, swId, obj.second[0].first);
         }
+        if (*swId == "retimer_bundle_active")
+        {
+            sw_util::getRetimerBundleFw(asyncResp, swId,
+                                        obj.second[0].first);
+        }
         getSoftwareVersion(asyncResp, obj.second[0].first, obj.first, *swId,
                            hostNumber);
     }
