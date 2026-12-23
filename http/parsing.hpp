@@ -51,10 +51,15 @@ class BmcwebSaxParse : public nlohmann::json::json_sax_t
     constexpr static int maxDepth = 10;
 
     int totalValues = 0;
-    constexpr static int maxValues = 500;
+    int maxValues = defaultMaxValues;
 
   public:
-    BmcwebSaxParse(nlohmann::json& j) : parser(j, false) {}
+    constexpr static int defaultMaxValues = 500;
+
+    explicit BmcwebSaxParse(nlohmann::json& j,
+                            int maxValuesLimit = defaultMaxValues) :
+        parser(j, false), maxValues(maxValuesLimit)
+    {}
 
     bool null() override
     {
@@ -190,7 +195,9 @@ class BmcwebSaxParse : public nlohmann::json::json_sax_t
 };
 } // namespace details
 
-inline std::optional<nlohmann::json> parseStringAsJson(std::string_view body)
+inline std::optional<nlohmann::json> parseStringAsJson(
+    std::string_view body,
+    int maxValues = details::BmcwebSaxParse::defaultMaxValues)
 {
     nlohmann::json jsonOut;
     // Arbitrarily limit to 1MB payloads
@@ -199,7 +206,7 @@ inline std::optional<nlohmann::json> parseStringAsJson(std::string_view body)
         BMCWEB_LOG_WARNING("Request body is too large");
         return std::nullopt;
     }
-    details::BmcwebSaxParse sax(jsonOut);
+    details::BmcwebSaxParse sax(jsonOut, maxValues);
 
     if (!nlohmann::json::sax_parse(body, &sax))
     {
@@ -210,8 +217,9 @@ inline std::optional<nlohmann::json> parseStringAsJson(std::string_view body)
     return jsonOut;
 }
 
-inline JsonParseResult parseRequestAsJson(const crow::Request& req,
-                                          nlohmann::json& jsonOut)
+inline JsonParseResult parseRequestAsJson(
+    const crow::Request& req, nlohmann::json& jsonOut,
+    int maxValues = details::BmcwebSaxParse::defaultMaxValues)
 {
     std::string_view contentType =
         req.getHeaderValue(boost::beast::http::field::content_type);
@@ -223,7 +231,7 @@ inline JsonParseResult parseRequestAsJson(const crow::Request& req,
             return JsonParseResult::BadContentType;
         }
     }
-    std::optional<nlohmann::json> obj = parseStringAsJson(req.body());
+    std::optional<nlohmann::json> obj = parseStringAsJson(req.body(), maxValues);
     if (!obj)
     {
         BMCWEB_LOG_WARNING("Failed to parse json in request");
